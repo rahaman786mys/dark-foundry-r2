@@ -547,7 +547,7 @@ def document_state(doc):
         if not isinstance(entry, list) or len(entry) != 4:
             refuse(422, "validation_failed",
                    "a release is [ecosystem, package, version, day]")
-        key, text = package_key(entry, "a release")
+        key, text = package_key(entry[:3], "a release")
         at = a_version(text, key[0])
         day = in_past(entry[3], "a release day")
         versions = state.releases.setdefault(key, {})
@@ -940,7 +940,7 @@ class App:
         if parts and parts[0] == "_test":
             return self._test(method, parts, raw)
         if method == "GET" and parts == ["dashboard"]:
-            refuse(404, "not_found", "no route GET /dashboard")
+            return 200, DASHBOARD
 
         caller = self.caller(headers)
 
@@ -1593,6 +1593,167 @@ class App:
 
 
 # --- HTTP --------------------------------------------------------------------------------
+
+DASHBOARD = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure dashboard</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; }
+  body { margin: 2rem; color: #17202a; }
+  h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+  .bar { display: flex; gap: .75rem; align-items: end; flex-wrap: wrap; margin-bottom: 1rem; }
+  label { display: flex; flex-direction: column; gap: .25rem; font-size: .8rem; }
+  input, select, button { font: inherit; padding: .35rem .5rem; }
+  button { cursor: pointer; }
+  #dashboard-error { color: #a02525; font-weight: 600; margin: .5rem 0 1rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  th, td { text-align: left; border-bottom: 1px solid #dde3ea; padding: .35rem .5rem; }
+  #fleet dl { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .5rem; }
+  #fleet dt { font-size: .75rem; color: #5b6b7c; }
+  #fleet dd { margin: 0 0 .75rem; font-size: 1.15rem; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>Exposure</h1>
+<div class="bar">
+  <label>Ops token
+    <input data-testid="dashboard-token" type="password" autocomplete="off">
+  </label>
+  <button data-testid="dashboard-open" type="button">Open</button>
+  <button data-testid="dashboard-refresh" type="button">Refresh</button>
+  <label>Ecosystem
+    <select data-testid="exposures-ecosystem">
+      <option value="">every ecosystem</option>
+      <option value="plain">plain</option>
+      <option value="wren">wren</option>
+      <option value="heron">heron</option>
+      <option value="crane">crane</option>
+    </select>
+  </label>
+</div>
+<p data-testid="dashboard-error" id="dashboard-error" hidden></p>
+<section id="fleet" hidden>
+  <dl>
+    <div><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+    <div><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+    <div><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+    <div><dt>Exploited open</dt><dd data-testid="summary-exploited-open"></dd></div>
+    <div><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
+  </dl>
+  <table>
+    <thead>
+      <tr><th>Deployment / advisory</th><th>Package</th><th>Version</th>
+          <th>Fix by</th><th>State</th></tr>
+    </thead>
+    <tbody data-testid="exposures"></tbody>
+  </table>
+</section>
+<script>
+(function () {
+  "use strict";
+  var token = document.querySelector('[data-testid="dashboard-token"]');
+  var open = document.querySelector('[data-testid="dashboard-open"]');
+  var refresh = document.querySelector('[data-testid="dashboard-refresh"]');
+  var filter = document.querySelector('[data-testid="exposures-ecosystem"]');
+  var error = document.getElementById("dashboard-error");
+  var fleet = document.getElementById("fleet");
+  var rows = document.querySelector('[data-testid="exposures"]');
+  var opened = false;
+
+  function fail(message) {
+    error.textContent = message;
+    error.hidden = false;
+    fleet.hidden = true;
+    opened = false;
+  }
+
+  function cell(row, suffix, text) {
+    var td = document.createElement("td");
+    var span = document.createElement("span");
+    span.setAttribute("data-testid", suffix);
+    span.textContent = text;
+    td.appendChild(span);
+    row.appendChild(td);
+  }
+
+  function draw(summary, exposures) {
+    var numbers = {
+      "summary-day": summary.day,
+      "summary-open-exposures": summary.open_exposures,
+      "summary-overdue": summary.overdue,
+      "summary-exploited-open": summary.exploited_open,
+      "summary-risk": summary.risk
+    };
+    Object.keys(numbers).forEach(function (name) {
+      document.querySelector('[data-testid="' + name + '"]').textContent =
+        String(numbers[name]);
+    });
+    rows.textContent = "";
+    exposures.forEach(function (exposure) {
+      var id = exposure.deployment_id + "/" + exposure.advisory_id;
+      var row = document.createElement("tr");
+      row.setAttribute("data-testid", "exposure-" + id);
+      row.setAttribute("data-state", exposure.exploited ? "exploited"
+        : exposure.overdue ? "overdue" : "open");
+      cell(row, "exposure-" + id + "-package",
+           exposure.ecosystem + " " + exposure.package);
+      cell(row, "exposure-" + id + "-version", exposure.version);
+      cell(row, "exposure-" + id + "-due", String(exposure.fix_by));
+      cell(row, "exposure-" + id + "-state", exposure.exploited ? "exploited"
+        : exposure.overdue ? "overdue" : "open");
+      rows.appendChild(row);
+    });
+  }
+
+  function load() {
+    var header = {Authorization: "Bearer " + token.value.trim()};
+    return fetch("/summary", {headers: header})
+      .then(function (response) {
+        if (!response.ok) {
+          throw new Error("The token is not the ops token.");
+        }
+        return response.json();
+      })
+      .then(function (summary) {
+        var query = "?limit=50";
+        if (filter.value) {
+          query += "&ecosystem=" + encodeURIComponent(filter.value);
+        }
+        return fetch("/exposures" + query, {headers: header})
+          .then(function (response) {
+            if (!response.ok) {
+              throw new Error("The token is not the ops token.");
+            }
+            return response.json();
+          })
+          .then(function (page) {
+            draw(summary, page.exposures);
+            error.hidden = true;
+            fleet.hidden = false;
+            opened = true;
+          });
+      })
+      .catch(function (problem) {
+        fail(problem.message || "The fleet could not be read.");
+      });
+  }
+
+  open.addEventListener("click", load);
+  refresh.addEventListener("click", function () {
+    if (token.value.trim()) { load(); }
+  });
+  filter.addEventListener("change", function () {
+    if (opened) { load(); }
+  });
+}());
+</script>
+</body>
+</html>
+"""
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
