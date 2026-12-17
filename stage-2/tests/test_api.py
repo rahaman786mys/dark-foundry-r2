@@ -166,7 +166,8 @@ def test_r4_token_body_shape(fleet):
 def test_r5_release_shape_and_duplicates(fleet, act):
     answer = act.release("1.2.0")
     assert answer.status_code == 201
-    assert answer.json() == {"release": {"package": "libz", "version": "1.2.0", "day": 0}}
+    assert answer.json() == {"release": {"ecosystem": "plain", "package": "libz",
+                                         "version": "1.2.0", "day": 0}}
     error(act.release("1.2.0"), 409, "already_released")
 
 
@@ -194,7 +195,7 @@ def test_r6_advisory_shape(fleet, act):
                         ranges=[{"introduced": "1.0.0", "fixed": "1.2.0"}])
     assert answer.status_code == 201
     assert answer.json() == {"advisory": {
-        "advisory_id": "A1", "package": "libz",
+        "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
         "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
         "severity": 75, "likelihood": 120, "published_day": 0, "exploited_day": None}}
     error(act.advise("A1"), 409, "already_exists")

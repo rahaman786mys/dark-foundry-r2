@@ -22,7 +22,8 @@ def test_r8_a_scan_replaces_what_runs(fleet, act):
     answer = act.scan("d1", 1, libq="2.0.0")
     assert answer.status_code == 200
     record = answer.json()["deployment"]
-    assert record["packages"] == [{"package": "libq", "version": "2.0.0"}]
+    assert record["packages"] == [{"ecosystem": "plain", "package": "libq",
+                                   "version": "2.0.0"}]
     assert record["last_scan_day"] == 1
 
 
@@ -52,7 +53,7 @@ def test_r8_scan_validation(fleet, act):
                     {"day": 0, "packages": []}).status_code == 404
     body = act.scan("d1", 0, libz="1.0.0")
     assert body.json()["deployment"]["packages"] == [
-        {"package": "libz", "version": "1.0.0"}]
+        {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]
 
 
 # --- R11: exposure lifecycle ------------------------------------------------------------
@@ -66,7 +67,8 @@ def test_r11_a_scan_opens_an_exposure(fleet, act):
     listed = rows(fleet.ops)
     assert listed["has_more"] is False
     assert listed["exposures"] == [{
-        "deployment_id": "d1", "advisory_id": "A1", "package": "libz", "version": "1.0.0",
+        "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain",
+        "package": "libz", "version": "1.0.0",
         "opened_day": 4, "fix_by": 34, "exploited": False, "overdue": False}]
 
 

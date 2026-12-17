@@ -69,7 +69,8 @@ def test_r13_plan_changes_nothing_that_runs(fleet, act):
     libz_fleet(fleet, act)
     assert act.plan(0, 3).status_code == 201
     got = fleet.ops.get("/deployments/d1").json()["deployment"]
-    assert got["packages"] == [{"package": "libz", "version": "1.0.0"}]
+    assert got["packages"] == [{"ecosystem": "plain", "package": "libz",
+                                "version": "1.0.0"}]
     assert len(fleet.ops.get("/exposures").json()["exposures"]) == 3
 
 
