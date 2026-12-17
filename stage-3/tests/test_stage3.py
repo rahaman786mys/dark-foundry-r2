@@ -163,6 +163,14 @@ def test_r11_as_of_is_a_day_up_to_the_highest_accepted(fleet):
         assert fleet.ops.get("/exposures", params={"as_of": bad}).status_code == 422
 
 
+def test_r11_an_empty_as_of_is_refused(fleet):
+    assert fleet.ops.get("/exposures", params={"as_of": ""}).status_code == 422
+    assert fleet.ops.get("/summary", params={"as_of": ""}).status_code == 422
+    assert fleet.ops.get("/deployments/d3", params={"as_of": ""}).status_code == 422
+    # stage-1/2 behaviour for limit= and after= stays: an empty value is absent there
+    assert fleet.ops.get("/exposures", params={"limit": "", "after": ""}).status_code == 200
+
+
 def test_r12_exposures_read_as_they_stood(fleet):
     played(fleet)
     past = fleet.ops.get("/exposures", params={"as_of": 1}).json()["exposures"]
@@ -269,6 +277,24 @@ def test_r17_the_policy_walks_on_and_passes_over(fleet):
     assert scan(fleet, "d3", 0, libz="1.0.0").status_code == 200
     plan = fleet.post(fleet.ops, "/plans", {"day": 0, "slots": 5})
     assert upgrades(plan) == [("d3", "libz", "2.0.0")]
+
+
+def test_r18_the_policy_ranks_every_exposure_globally(fleet, act):
+    """d1 has two exposures (180 and 30) and d2 one (150); two slots. The policy takes
+    weight order across deployments, not one deployment to the end."""
+    for package in ("liba", "libb", "libc"):
+        for version in ("1.0.0", "1.1.0"):
+            assert act.release(version, 0, package).status_code == 201
+    for advisory_id, package, severity in (("A1", "liba", 60), ("A2", "libb", 10),
+                                           ("B1", "libc", 30)):
+        assert act.advise(advisory_id, 0, package=package, severity=severity,
+                          ranges=[{"introduced": None, "fixed": "1.1.0"}]
+                          ).status_code == 201
+    assert act.scan("d1", 0, liba="1.0.0", libb="1.0.0").status_code == 200
+    assert act.scan("d2", 0, libc="1.0.0").status_code == 200
+    plan = act.plan(0, 2)
+    assert plan.status_code == 201
+    assert sorted(upgrades(plan)) == [("d1", "liba", "1.1.0"), ("d2", "libc", "1.1.0")]
 
 
 # --- R21: the export and a restart keep what the stage added ------------------------------

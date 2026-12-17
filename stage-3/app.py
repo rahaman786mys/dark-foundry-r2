@@ -1801,6 +1801,8 @@ class App:
         used = set()          # the slot keys the plan already takes
         upgrades = {}         # (deployment_id, key) -> order
         moved_by = {}         # deployment_id -> {key: order}
+        stamp = {}            # deployment_id -> how many times the plan has moved it
+        tried = {}            # a ranked row's index -> the stamp it was last tried at
 
         def affordable(key, at):
             if key[0] == "plain":
@@ -1814,6 +1816,7 @@ class App:
                 used.add((key[0], key[1], at))
             upgrades[(deployment_id, key)] = at
             moved_by.setdefault(deployment_id, {})[key] = at
+            stamp[deployment_id] = stamp.get(deployment_id, 0) + 1
 
         def moved_of(deployment_id):
             return moved_by.get(deployment_id, {})
@@ -1873,37 +1876,32 @@ class App:
         def try_add(deployment, key, closers):
             for at in closers:
                 if not affordable(key, at):
-                    return False
+                    continue      # a later closer may share a slot the plan already takes
                 if consistent(deployment, {**moved_of(deployment.deployment_id), key: at}):
                     take(deployment.deployment_id, key, at)
                     return True
             return False
 
-        by_dep = {}
-        for row in ranked:
-            by_dep.setdefault(row[0][1], []).append(row)
-
-        def walk(deployment_id):
-            """Add every upgrade rule 3 allows, re-walking the deployment's exposures when
-            one is added so an upgrade it needs is not missed."""
-            changed = True
-            deployment = state.deployments[deployment_id]
-            while changed:
-                changed = False
-                for _rank, key, _running_at, closers in by_dep.get(deployment_id, ()):
+        def walk():
+            """Add upgrades in the policy's one global order: every open exposure the
+            deployment's windows include and some rule-3-allowed version would close, by
+            weight, then lower deployment_id, then lower advisory_id. A row is tried again
+            only after its deployment's upgrades change, which is the policy's re-walk."""
+            while True:
+                added = False
+                for index, (_rank, key, _running_at, closers) in enumerate(ranked):
+                    deployment_id = _rank[1]
                     if (deployment_id, key) in upgrades:
                         continue
-                    if try_add(deployment, key, closers):
-                        changed = True
-            return
+                    if tried.get(index) == stamp.get(deployment_id, 0):
+                        continue
+                    tried[index] = stamp.get(deployment_id, 0)
+                    if try_add(state.deployments[deployment_id], key, closers):
+                        added = True
+                if not added:
+                    return
 
-        walked = set()
-        for row in ranked:
-            deployment_id = row[0][1]
-            if deployment_id in walked:
-                continue
-            walked.add(deployment_id)
-            walk(deployment_id)
+        walk()
 
         above_cache = {}
         safe_cache = {}
@@ -2029,7 +2027,7 @@ class App:
             and that close the exposure, or None."""
             for at in closers:
                 if not affordable(key, at):
-                    return None
+                    continue
                 if search_purse["spent"]:
                     return None
                 got = repair(deployment, {key: at}, set(), RULE_FOUR_SET_NODES,
@@ -2039,14 +2037,17 @@ class App:
             return None
 
         failures = set()      # a set search that failed stays failed: the plan only grows
-        while len(used) < slots and not search_purse["spent"]:
+        while not search_purse["spent"]:
             progress = False
             for _rank, key, _running_at, closers in ranked:
                 deployment_id = _rank[1]
                 if (deployment_id, key) in upgrades:
                     continue
                 deployment = state.deployments[deployment_id]
-                mark = (deployment_id, key, frozenset(moved_of(deployment_id).items()))
+                # each advisory's row is its own search: the same package can have
+                # different closing versions for different advisories
+                mark = (deployment_id, key, _rank[2],
+                        frozenset(moved_of(deployment_id).items()))
                 if mark in failures:
                     continue
                 found = close_set(deployment, key, closers)
@@ -2055,7 +2056,7 @@ class App:
                     continue
                 for package_key, at in found.items():
                     take(deployment_id, package_key, at)
-                walk(deployment_id)
+                walk()
                 progress = True
                 break
             if not progress:
@@ -2359,7 +2360,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = self.read_body()
             parsed = urlsplit(self.path)
-            status, payload = APP.dispatch(method, parsed.path, parse_qs(parsed.query),
+            status, payload = APP.dispatch(method, parsed.path,
+                                           parse_qs(parsed.query, keep_blank_values=True),
                                            self.headers, raw)
         except Refusal as refusal:
             status, payload = refusal.status, {"error": {"code": refusal.code,
