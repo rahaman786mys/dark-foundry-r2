@@ -983,6 +983,9 @@ class App:
         if method == "POST" and parts == ["yanks"]:
             self.need(caller, (FEED,))
             return self.post_yanks(caller, headers, self.json_body(raw))
+        if method == "POST" and parts == ["freezes"]:
+            self.need(caller, (TEAM, OPS))
+            return self.post_freezes(caller, headers, self.json_body(raw))
         refuse(404, "not_found", f"no route {method} {path}")
 
     # ---- callers (spec 4, 5) -----------------------------------------------------------
@@ -1422,6 +1425,35 @@ class App:
 
         return self.guarded(caller, headers, "/yanks", body, run)
 
+    # ---- freezes (stage 2) --------------------------------------------------------------
+
+    def post_freezes(self, caller, headers, body):
+        body_object(body, ("deployment_id", "from", "until", "day"))
+        deployment_id = an_id(body["deployment_id"], "deployment_id")
+        start = a_day(body["from"], "from")
+        until = a_day(body["until"], "until")
+        day = a_day(body["day"])
+        if start < day:
+            refuse(422, "validation_failed", "from is before the freeze's day")
+        if until < start:
+            refuse(422, "validation_failed", "until is before from")
+        answer = {"freeze": {"deployment_id": deployment_id, "from": start,
+                             "until": until, "day": day}}
+
+        def run():
+            state = self.state
+            if day < state.accepted:
+                refuse(409, "stale_time", "day is behind the highest accepted day")
+            deployment = state.deployments.get(deployment_id)
+            if deployment is None:
+                refuse(404, "not_found", "no such deployment")
+            if caller[0] == TEAM and caller[1] != deployment.team_id:
+                refuse(404, "not_found", "no such deployment")
+            return ({"op": "freeze", "deployment_id": deployment_id, "start": start,
+                     "until": until, "day": day}, 201, answer)
+
+        return self.guarded(caller, headers, "/freezes", body, run)
+
     def make_plan(self, day, slots):
         """The policy of spec "A starting policy", with slots counted as "Plans" says.
 
@@ -1436,17 +1468,23 @@ class App:
         if not slots:
             return {"day": day, "slots": slots, "upgrades": []}
         frozen = state.frozen_on(day)
-        weight = self.weight
+        criticality = {deployment_id: deployment.criticality_on(day)
+                       for deployment_id, deployment in state.deployments.items()}
+        weekday = day % 7
         ranked = []
         for (deployment_id, advisory_id), exposure in state.exposures.items():
             deployment = state.deployments[deployment_id]
-            if day % 7 not in deployment.windows or deployment_id in frozen:
+            if weekday not in deployment.windows or deployment_id in frozen:
                 continue
             key = (exposure["ecosystem"], exposure["package"])
             if key not in deployment.runs:
                 continue
-            ranked.append((-weight(deployment_id, advisory_id, exposure["fix_by"], day),
-                           deployment_id, advisory_id, key))
+            advisory = state.advisories[advisory_id]
+            exploited = advisory["exploited_day"] is not None \
+                and advisory["exploited_day"] <= day
+            weight = (criticality[deployment_id] * advisory["severity"]
+                      * (10 if exploited else 1) * (5 if day > exposure["fix_by"] else 1))
+            ranked.append((-weight, deployment_id, advisory_id, key))
         ranked.sort()
         used = set()          # slot keys the plan already takes
         by_key = {}           # key -> the target orders the plan already uses
