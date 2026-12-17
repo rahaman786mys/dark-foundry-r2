@@ -8,6 +8,7 @@ network is needed at run time.
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -126,6 +127,14 @@ def inside(version, ranges):
                and (one["high"] is None or version < one["high"]) for one in ranges)
 
 
+def covered(version, spans):
+    """Whether `version` lies inside any (low, high) span - the hot inner test."""
+    for low, high in spans:
+        if (low is None or version >= low) and (high is None or version < high):
+            return True
+    return False
+
+
 def fix_by(opened_day, severity):
     """An exposure's fix-by day (spec 9)."""
     return opened_day + next(days for floor, days in FIX_DAYS if severity >= floor)
@@ -151,6 +160,7 @@ class Deployment:
         self.deployment_id = deployment_id
         self.team_id = team_id
         self.settings = [(0, criticality, list(windows))]   # [(day, criticality, windows)]
+        self.on_day = {}                                    # day -> criticality
         self.runs = {}                                      # package -> version text
         self.last_scan_day = None
         self.scans = []                                     # [(day, {package: version})]
@@ -162,6 +172,19 @@ class Deployment:
     @property
     def windows(self):
         return self.settings[-1][2]
+
+    def criticality_on(self, day):
+        """The criticality this deployment has on `day` (spec 8), cached per day."""
+        found = self.on_day.get(day)
+        if found is None:
+            found = [criticality for when, criticality, _windows in self.settings
+                     if when <= day][-1]
+            self.on_day[day] = found
+        return found
+
+    def change(self, day, criticality, windows):
+        self.settings.append((day, criticality, windows))
+        self.on_day.clear()
 
 
 class State:
@@ -179,6 +202,18 @@ class State:
         self.plans = {}        # day -> plan record
         self.accepted = 0      # the highest day a 200 or 201 has accepted
         self.idem = {}         # (caller key, Idempotency-Key) -> completed response
+        self._sorted_keys = None   # cached sorted (deployment, advisory) keys
+        self._summary = None       # cached summary once nothing has changed
+
+    def sorted_keys(self):
+        if self._sorted_keys is None:
+            self._sorted_keys = sorted(self.exposures)
+        return self._sorted_keys
+
+    def touched(self):
+        """Something about the fleet changed: drop what was derived from it."""
+        self._sorted_keys = None
+        self._summary = None
 
 
 def public_advisory(record):
@@ -217,12 +252,14 @@ def open_exposure(state, deployment, advisory_id, version, day):
     existing = state.exposures.get(key)
     if existing is not None:
         existing["version"] = version
+        state._summary = None
         return
     record = state.advisories[advisory_id]
     state.exposures[key] = {
         "package": record["package"], "version": version, "opened_day": day,
         "fix_by": fix_by(day, record["severity"]),
     }
+    state.touched()
 
 
 def refresh_exposures(state, deployment, day):
@@ -238,6 +275,7 @@ def refresh_exposures(state, deployment, day):
     for key in [one for one in state.exposures
                 if one[0] == deployment.deployment_id and one[1] not in holding]:
         del state.exposures[key]
+        state.touched()
     for advisory_id, text in holding.items():
         open_exposure(state, deployment, advisory_id, text, day)
 
@@ -516,10 +554,10 @@ def apply_op(state, op):
         refresh_exposures(state, deployment, op["day"])
     elif kind == "change":
         deployment = state.deployments[op["deployment_id"]]
-        deployment.settings.append((
+        deployment.change(
             op["day"],
             op["criticality"] if op["criticality"] is not None else deployment.criticality,
-            op["windows"] if op["windows"] is not None else list(deployment.windows)))
+            op["windows"] if op["windows"] is not None else list(deployment.windows))
     elif kind == "tokens":
         target, token = op["target"], op["token"]
         if "team_id" in target:
@@ -538,6 +576,7 @@ def apply_op(state, op):
         state.plans[op["plan"]["day"]] = op["plan"]
     else:
         raise ValueError(f"unknown journal op {kind!r}")
+    state.touched()
     return None
 
 
@@ -1052,13 +1091,20 @@ class App:
                 refuse(404, "not_found", "no such deployment")
             if caller[0] == TEAM and caller[1] != deployment.team_id:
                 refuse(404, "not_found", "no such deployment")
+        keys = state.sorted_keys()
+        start = bisect.bisect_left(keys, (wanted, "")) if wanted is not None else 0
+        if after is not None:
+            start = max(start, bisect.bisect_right(keys, after))
         rows = []
-        for key in sorted(state.exposures):
+        for index in range(start, len(keys)):
+            key = keys[index]
             deployment_id, advisory_id = key
+            if wanted is not None and deployment_id != wanted:
+                if deployment_id > wanted:
+                    break
+                continue
             deployment = state.deployments.get(deployment_id)
             if deployment is None:
-                continue
-            if wanted is not None and deployment_id != wanted:
                 continue
             if caller[0] == TEAM and deployment.team_id != caller[1]:
                 continue
@@ -1076,6 +1122,8 @@ class App:
                 "exploited": advisory["exploited_day"] is not None,
                 "overdue": state.accepted > exposure["fix_by"],
             })
+            if len(rows) > limit:
+                break
         return 200, {"exposures": rows[:limit], "has_more": len(rows) > limit}
 
     @staticmethod
@@ -1107,6 +1155,10 @@ class App:
     def make_plan(self, day, slots):
         """Rules 3 and 4 of spec 1: the upgrades that close the most weight per slot."""
         state = self.state
+        if not slots:
+            return {"day": day, "slots": slots, "upgrades": []}
+        criticality = {deployment_id: deployment.criticality_on(day)
+                       for deployment_id, deployment in state.deployments.items()}
         groups = {}   # (deployment, package) -> [(advisory, running version)]
         for (deployment_id, advisory_id), exposure in state.exposures.items():
             deployment = state.deployments[deployment_id]
@@ -1114,6 +1166,10 @@ class App:
                 continue
             groups.setdefault((deployment_id, exposure["package"]), []).append(
                 (advisory_id, exposure["fix_by"]))
+        spans = {advisory_id: [(one["low"], one["high"])
+                              for one in advisory["ranges"]]
+                 for advisory_id, advisory in state.advisories.items()}
+        ordered = {}     # package -> [(version tuple, text)] sorted
         candidates = []
         for (deployment_id, package), held in groups.items():
             deployment = state.deployments[deployment_id]
@@ -1125,21 +1181,46 @@ class App:
             if released is None:
                 continue
             current = released[0]
-            held_ids = {advisory_id for advisory_id, _fix in held}
+            ladder = ordered.get(package)
+            if ladder is None:
+                ladder = sorted((value[0], text) for text, value in versions.items())
+                ordered[package] = ladder
+            later = [(value, text) for value, text in ladder if value > current]
+            if not later:
+                continue
+            held_spans = [(advisory_id, fix, spans[advisory_id]) for advisory_id, fix in held]
+            probe = {later[-1][1]}      # the newest release closes the most, at worst
+            for _advisory_id, _fix, span in held_spans:
+                for value, text in later:
+                    if not covered(value, span):
+                        probe.add(text)
+                        break
+            held_ids = {advisory_id for advisory_id, _fix, _span in held_spans}
             best = None
-            for text, released in versions.items():
-                version = released[0]
-                if version <= current:
-                    continue
-                closed = sum(self.weight(deployment_id, advisory_id, fix, day)
-                             for advisory_id, fix in held
-                             if not inside(version, state.advisories[advisory_id]["ranges"]))
+            for text in probe:
+                version = versions[text][0]
+                closed = 0
+                for advisory_id, fix, span in held_spans:
+                    if covered(version, span):
+                        continue
+                    advisory = state.advisories[advisory_id]
+                    exploited = advisory["exploited_day"] is not None \
+                        and advisory["exploited_day"] <= day
+                    closed += (criticality[deployment_id] * advisory["severity"]
+                               * (10 if exploited else 1) * (5 if day > fix else 1))
                 if not closed:
                     continue
-                opened = sum(self.opening_weight(deployment_id, advisory_id, day)
-                             for advisory_id in state.by_package.get(package, ())
-                             if advisory_id not in held_ids
-                             and inside(version, state.advisories[advisory_id]["ranges"]))
+                opened = 0
+                for advisory_id in state.by_package.get(package, ()):
+                    if advisory_id in held_ids:
+                        continue
+                    advisory = state.advisories[advisory_id]
+                    if not covered(version, spans[advisory_id]):
+                        continue
+                    exploited = advisory["exploited_day"] is not None \
+                        and advisory["exploited_day"] <= day
+                    opened += criticality[deployment_id] * advisory["severity"] * (
+                        10 if exploited else 1)
                 score = (closed - opened, closed)
                 if best is None or score > best[0] or (score == best[0] and version < best[1]):
                     best = (score, version, text)
@@ -1152,9 +1233,7 @@ class App:
                              for _score, deployment_id, package, text in candidates[:slots]]}
 
     def criticality(self, deployment_id, day):
-        deployment = self.state.deployments[deployment_id]
-        return [criticality for when, criticality, _windows in deployment.settings
-                if when <= day][-1]
+        return self.state.deployments[deployment_id].criticality_on(day)
 
     def weight(self, deployment_id, advisory_id, fix, day):
         """An open exposure's weight on `day` (spec 11)."""
@@ -1174,17 +1253,26 @@ class App:
 
     def get_summary(self):
         state = self.state
+        if state._summary is not None:
+            return 200, state._summary
         day = state.accepted
         overdue = exploited_open = risk = 0
+        criticality = {deployment_id: deployment.criticality_on(day)
+                       for deployment_id, deployment in state.deployments.items()}
         for (deployment_id, advisory_id), exposure in state.exposures.items():
             advisory = state.advisories[advisory_id]
             if day > exposure["fix_by"]:
                 overdue += 1
             if advisory["exploited_day"] is not None:
                 exploited_open += 1
-            risk += self.weight(deployment_id, advisory_id, exposure["fix_by"], day)
-        return 200, {"day": day, "open_exposures": len(state.exposures),
-                     "overdue": overdue, "exploited_open": exploited_open, "risk": risk}
+            exploited = advisory["exploited_day"] is not None \
+                and advisory["exploited_day"] <= day
+            risk += (criticality[deployment_id] * advisory["severity"]
+                     * (10 if exploited else 1) * (5 if day > exposure["fix_by"] else 1))
+        state._summary = {"day": day, "open_exposures": len(state.exposures),
+                          "overdue": overdue, "exploited_open": exploited_open,
+                          "risk": risk}
+        return 200, state._summary
 
 # --- HTTP --------------------------------------------------------------------------------
 
