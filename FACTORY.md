@@ -1,7 +1,8 @@
 # DARK FOUNDRY
 
 A four-seat software factory. This document is enough for another team to stand the
-factory up.
+factory up. This repository is the factory's second complete run; the first is at
+`github.com/rahaman786mys/dark-foundry`.
 
 ## Seats
 
@@ -19,13 +20,18 @@ What another team needs, in order:
 1. **Four agents in Band Desktop**, named Lead, Implementer, Reviewer, Verifier. Attach
    each one to the harness and model in the table above, and give each the mandate file
    named after it — the mandate is the seat's system prompt, not a summary of it.
-2. **One empty room per stage.** Add the four agents to the room and send nothing yet.
+2. **One empty room per stage.** Add the four agents and send nothing yet.
    `band room list`, `band room participants` and `band room send --mention` are enough to
-   drive it from a terminal, and the room's ⋮ menu downloads the log afterwards.
+   drive it from a terminal, and the room's ⋮ menu downloads the log afterwards. The
+   four agents' "joined the conversation" events carry the room's creation time, so if
+   delivery time is measured from the first seat event, create each room just before you
+   dispatch it, not all four up front.
 3. **One dispatch per stage**, from the human, with a real `@Lead` mention: the working
    folder, the result repository, the stage spec path, the copy-forward rule, the check
    command with a fresh `--out` folder each run, and the ban on a human in the loop. That
-   message is the run's only human input.
+   message is the run's only human input. Put the two hard rules in it: *never delete or
+   empty a working file before its replacement is written and passes a check*, and *do not
+   call tools that return images* when the model is text-only.
 4. **Read the room, not the code.** The Lead posts handoffs and acceptance; every seat
    posts its revision, verdict or walk before it stops. If a seat goes quiet, the Lead
    mentions it again; if a room dies, open a fresh room for that stage rather than sending
@@ -34,9 +40,10 @@ What another team needs, in order:
    (`--mode isolated`, network-none), a `claimed stage: N` in each folder, and no folder
    passing the next stage's suite.
 
-Two notes from this run: the seats' thoughts and tool calls count against BAND's 100,000
-messages per room, so one room per stage is not optional; and a runtime that has been
-restarted shows `presence=live` without resuming its turn, so recovery means a fresh room.
+Three notes from this run: the seats' thoughts and tool calls count against BAND's 100,000
+messages per room, so even one stage can exhaust a room; a runtime that has been restarted
+shows `presence=live` without resuming its turn, so recovery means a fresh room; and a
+provider that rejects image inputs kills the turn that first returns an image.
 
 ## Design choices and why
 
@@ -61,53 +68,73 @@ restarted shows `presence=live` without resuming its turn, so recovery means a f
 
 ## What it cost
 
-- Wall-clock: the four stages took **1 h 15 m, 51 m, 7 h 55 m and 1 h 59 m** from the
-  first commit of the stage to the revision that claimed it — **11 h 59 m** of seat
-  time. On the calendar that spans **2 days 2 h 32 m**, because each stage waited for a
-  human to open its room, and two stage-4 rooms died before the third finished.
+- Wall-clock: the four stages took **2 h 02 m, 1 h 06 m, 4 h 31 m and 3 h 19 m** from the
+  first commit of the stage to the revision that claimed it — **10 h 58 m** of seat
+  time. On the calendar that is one day: the first stage commit at 07:26 and the last
+  claim at 22:14 (local), **14 h 48 m**. Measured from the room logs as first-to-last seat
+  message it is 15 h 02 m (excluding the four "joined the conversation" events) or
+  36 h 58 m (counting them, because all four rooms were created before the run started).
 - Model spend per model: one model for every seat,
   `deepseek/deepseek-v4.1-flash-1017-free` (free tier, $0.00).
-- Tokens: **2,307,821** output, 16,336,486 input, 630,780,672 cache-read and 16,127,232
-  cache-write over **27** seat sessions (`usage.json`).
+- Tokens: **1,730,844** output, 15,786,958 input, 512,824,064 cache-read and 15,623,552
+  cache-write over **16** seat sessions (`usage.json`).
 
 ## How it catches bad work
 
-- **R14, stage 3.** The Reviewer rejected `91d9e96` because the plan answered in
-  **61.5 s** at 1,000 slots and **105.2 s** at 500 slots against a 1 s limit — the
-  starting policy had no index, and no shipped test asks for the maximum data volume.
-  The Implementer committed `6c0d0ac`, which brings the same two cases to **0.844 s** and
-  **0.656 s**. That rejection is the difference between a stage that scores and a stage
-  that is silently zero.
-- **R7, stage 4.** The Reviewer rejected `c426b67` with its own probe: a day-3 severity
-  amendment followed by a day-4 ranges-only amendment made `GET /exposures?as_of=4` and
-  `?as_of=5` report `fix_by` 90 — the published severity — where the severity in force
-  was 95, so the answer had to be 7. `as_of=3` was right, which located the bug in the
-  fold step. `3645771` folds every amendment up to the moment; the same probe then read
-  90 / 7 / 7 / 7 / 180 down the ladder.
-- **R5, stage 4.** The same review found `"since": null` accepted where the specification
-  requires `422`. Fixed in `b55c569`, one requirement per commit, each with the check that
-  proved it.
-- **R17 and R32, stage 1.** The Reviewer's cold suite rejected `c89b45d` because a used
-  `Idempotency-Key` was answered before the body was validated, and because a
-  present-but-empty `after` did not behave like an absent one. Both changed in `9325943`.
-- **D1, stage 1.** The Verifier's clean-room walk rejected `e95ac4f`: `POST /scans`
-  answered with the record as it was *before* the scan. Fixed in `9325943` and re-walked.
+- **R18, stage 3 — the planner lost to the policy it replaced.** The Reviewer rejected
+  `5ea9ab4`: on its own seed × profile matrix **7 of 9 quarters were worse than the
+  starting policy** the specification describes (worst: seed 1 standard, 34.32 M against
+  28.99 M, −18.4 %). `make_plan` walked one deployment to the end before the next, so a
+  lower-weight exposure took a slot before a higher-weight one. The same review reproduced
+  a rule-4 search blow-up (the "undertow" graph: over 90 s, `/health` blocked). The
+  Implementer's fix `a779c4e` bounded the rule-4 search, pruned infeasible requirements
+  and answered `/health` off the lock; `9cd9914` ranked the plan globally and re-walked
+  after each add. Plan at full width: 0.2 s at 1,000 slots.
+- **D1–D3, stage 4 — a pass is not an accept.** After the isolated harness already
+  claimed stage 4 at `9eea7ca`, the Reviewer's 89-check suite rejected it on three
+  findings: an acceptance covered days outside its own window (D1), a valid stage-1
+  export did not import (D2), and a stage-2 import lost the 14-day scan window (D3).
+  `a0ecf34` fixed all three and `10170f9` ported the checks; the same suite then read
+  89/89 and the Reviewer accepted.
+- **R1 and R18, stage 1.** The Reviewer's cold suite rejected `81ca168` because
+  unknown path ids were answered before the body was parsed (422 where the spec puts the
+  path id first, 404): fixed at `cd33008`. The same review then rejected `cd33008` on
+  R18 — the dense spec-maximum plan took too long — fixed at `acb8028` and `974ad79`
+  (1,000-slot plan 0.158 s at the full maximum, 0.069 s export, 0.51 s import).
+- **The shipped checks are not the stage.** At stage 1 the sample passed 8/8 while the
+  stage-2 probe failed — the expected checkpoint, not the finish; the Reviewer's 240
+  checks and two seeded quarters were what accepted it.
 
 ## What we tried that failed
 
-- **One room for all four stages.** It works until the room hits BAND's ceiling of
-  100,000 messages — thoughts and tool calls count — and stage 3's room went read-only in
-  the middle of its review. The fix was one room per stage, each dispatched once, with the
-  previous stage's folder copied forward.
-- **A single large rewrite.** In the second stage-4 room the Implementer deleted
-  `stage-4/app.py` to replace it with a new engine, and the thousand-line replacement never
-  landed; the folder was unbuildable and the seats went dormant. The retry dispatch added
-  *never delete or empty a working file before its replacement is written and passes a
-  check*, and stage 4 then arrived as five small commits, each with its own check.
-- **Restarting a dead runtime.** After a power cut, `band restart` brought every seat back
-  to `presence=live` and not one of them resumed its turn; the seats were live and silent
-  for hours. Presence is not progress. Only a fresh room restarted the work.
-- **Mandates v1.** They described the seats but not the failure mode. v2 added *posting is
-  delivery* and made the Lead chase a silent owner; v3 added the latency margin at the
-  specification's maximum size and the ban on silent stops. The mandates in this repository
-  are v3, which is the version that ran.
+- **BAND counts thoughts.** It caps a room at 100,000 messages, and thoughts and tool
+  calls count. Stage 3's room reached **99,898** messages right after the `9cd9914` fix:
+  the re-review and the acceptance could not be posted. The code is in the repository
+  and the isolated run claims stage 3, but the room ends on the Implementer's last
+  thought. The first run learned this at stage 3 too.
+- **An image tool on a text-only model.** In stage 2 the Verifier called `view_image` on
+  a dashboard screenshot; the provider rejected the `input_image` input
+  (`invalid_request_error`, json_parse_error) and the turn ended with an error — after
+  the Reviewer had already accepted 38/38. A runtime restart and `band runtime interrupt`
+  bring `presence=live` and no turn, so the stage-2 room has no Lead acceptance. Stages 3
+  and 4 were dispatched with "do not call tools that return images".
+- **Presence is not progress.** After the stage-2 crash, every restart brought the seats
+  back to `presence=live` and none resumed its turn. Only a fresh room restarts the work.
+- **A single large rewrite.** From the first run: the dispatch now says *never delete or
+  empty a working file before its replacement is written and passes a check*. It held in
+  all four stages: 33 commits, every stage copied forward unchanged first, then widened
+  one behaviour at a time.
+- **A full rewrite without that rule** (first run, stage 4): the Implementer deleted
+  `app.py` to replace it, the replacement never landed, and the folder was unbuildable.
+
+## What was left open in this run
+
+- Stage 2's room ends at the Reviewer's ACCEPT `da683f4` (38/38): the Verifier's walk
+  crashed at the image tool and the Lead's closing acceptance never posted.
+- Stage 3's room is read-only at 99,898 messages; the last fix `9cd9914` was never
+  re-reviewed in the room. My isolated run on it claims stage 3 and fails the stage-4
+  probe.
+- A known inherited defect, recorded by the Lead and not repaired because those folders
+  were frozen: `stage-2/app.py:1079` and `stage-3/app.py:1271` raise `NameError` when
+  exporting a state that has a yanked release (the loop binds `_at`, the entry writes
+  `day`).
