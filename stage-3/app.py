@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Exposure, stage 2 - the HTTP API.
+"""Exposure, stage 3 - the HTTP API.
 
 Tracks what each deployment runs, which published advisories that software is exposed to,
 and which upgrades to put on each day's patch plan. Packages belong to one of four
-ecosystems, each with its own version text and order. Standard library only; no outbound
-network is needed at run time.
+ecosystems, each with its own version text and order; a release says which versions of
+other packages it requires, an exposure names the top-level packages that bring it in, and
+the fleet can be read as it stood at the end of an earlier day. Standard library only; no
+outbound network is needed at run time.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+DAY_RE = re.compile(r"[0-9]+")
 
 ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 DEFAULT_ECOSYSTEM = "plain"
@@ -347,6 +350,17 @@ class Deployment:
             self.on_day[day] = found
         return found
 
+    def windows_on(self, day):
+        """The windows this deployment has on `day` (spec 8)."""
+        return [windows for when, _criticality, windows in self.settings if when <= day][-1]
+
+    def runs_on(self, day):
+        """What its latest scan up to `day` reported, or {} before the first."""
+        for when, found in reversed(self.scans):
+            if when <= day:
+                return found
+        return {}
+
     def change(self, day, criticality, windows):
         self.settings.append((day, criticality, windows))
         self.on_day.clear()
@@ -369,17 +383,37 @@ class State:
         self.freezes = []      # [(deployment_id, from, until, day)]
         self.accepted = 0      # the highest day a 200 or 201 has accepted
         self.idem = {}         # (caller key, Idempotency-Key) -> completed response
+        self.history = {}      # (deployment, advisory) -> [the exposure on each segment]
+        self.floor = None      # the earliest day `as_of` may name, after an import
         self._sorted_keys = None   # cached sorted (deployment, advisory) keys
+        self._history_keys = None  # cached sorted keys of every exposure ever opened
         self._summary = None       # cached summary once nothing has changed
+
+    def open_at(self, day):
+        """The exposures that were open at the end of `day` (stage 3, Reading the past)."""
+        found = {}
+        for key, segments in self.history.items():
+            for segment in reversed(segments):
+                if segment["from"] <= day:
+                    if segment["to"] is None or day < segment["to"]:
+                        found[key] = segment
+                    break
+        return found
 
     def sorted_keys(self):
         if self._sorted_keys is None:
             self._sorted_keys = sorted(self.exposures)
         return self._sorted_keys
 
+    def history_keys(self):
+        if self._history_keys is None:
+            self._history_keys = sorted(self.history)
+        return self._history_keys
+
     def touched(self):
         """Something about the fleet changed: drop what was derived from it."""
         self._sorted_keys = None
+        self._history_keys = None
         self._summary = None
 
     def frozen_on(self, day):
@@ -425,6 +459,13 @@ def open_exposure(state, deployment, advisory_id, key, version, day):
     exposure_key = (deployment.deployment_id, advisory_id)
     existing = state.exposures.get(exposure_key)
     if existing is not None:
+        if existing["version"] != version:
+            segments = state.history.setdefault(exposure_key, [])
+            if segments and segments[-1]["to"] is None:
+                segments[-1]["to"] = day
+            segments.append({"from": day, "to": None, "opened": existing["opened_day"],
+                             "due": existing["fix_by"], "version": version,
+                             "ecosystem": key[0], "package": key[1]})
         existing["version"] = version
         state._summary = None
         return
@@ -433,6 +474,10 @@ def open_exposure(state, deployment, advisory_id, key, version, day):
         "ecosystem": key[0], "package": key[1], "version": version,
         "opened_day": day, "fix_by": fix_by(day, record["severity"]),
     }
+    state.history[exposure_key] = [{"from": day, "to": None, "opened": day,
+                                    "due": fix_by(day, record["severity"]),
+                                    "version": version, "ecosystem": key[0],
+                                    "package": key[1]}]
     state.touched()
 
 
@@ -449,6 +494,9 @@ def refresh_exposures(state, deployment, day):
     for exposure_key in [one for one in state.exposures
                          if one[0] == deployment.deployment_id and one[1] not in holding]:
         del state.exposures[exposure_key]
+        segments = state.history.get(exposure_key)
+        if segments and segments[-1]["to"] is None:
+            segments[-1]["to"] = day
         state.touched()
     for advisory_id, (key, text) in holding.items():
         open_exposure(state, deployment, advisory_id, key, text, day)
@@ -460,12 +508,9 @@ def requirements_of(state, key, text):
     return () if released is None else released.get("requires", ())
 
 
-def via_map(state, deployment):
-    """For each package the deployment runs, the top-level packages that reach it
-    (stage 3, Top-level packages), by package name, sorted."""
-    if deployment.via is not None:
-        return deployment.via
-    running = deployment.runs
+def vias_from(state, running):
+    """For each package in `running`, the top-level packages that reach it (stage 3,
+    Top-level packages), by package name, sorted."""
     edges = {}
     for key, text in running.items():
         edges[key] = [(key[0], one["package"])
@@ -482,7 +527,13 @@ def via_map(state, deployment):
             seen.add(key)
             reached[key].add(top[1])
             stack.extend(edges[key])
-    deployment.via = {key: sorted(names) for key, names in reached.items()}
+    return {key: sorted(names) for key, names in reached.items()}
+
+
+def via_map(state, deployment):
+    """`vias_from` for what the deployment runs now, cached until it rescans."""
+    if deployment.via is None:
+        deployment.via = vias_from(state, deployment.runs)
     return deployment.via
 
 
@@ -526,9 +577,10 @@ def make_state(body):
     return state
 
 
-EXPORT_KEYS = {"service", "format", "teams", "deployments", "tokens", "releases",
+STAGE2_KEYS = {"service", "format", "teams", "deployments", "tokens", "releases",
                "advisories", "exposures", "plans", "yanks", "freezes", "accepted_day",
                "idempotency"}
+EXPORT_KEYS = STAGE2_KEYS | {"history"}
 
 
 def stage1_document(doc):
@@ -561,14 +613,15 @@ def document_state(doc):
     if not isinstance(doc, dict):
         refuse(422, "validation_failed", "that document is not an export of this service")
     service, fmt = doc.get("service"), doc.get("format")
-    if service == "exposure-stage1" and fmt == 1 and set(doc) == EXPORT_KEYS - {
+    if service == "exposure-stage1" and fmt == 1 and set(doc) == STAGE2_KEYS - {
             "yanks", "freezes"}:
         doc = stage1_document(doc)
+        service = doc["service"]
     elif service not in ("exposure-stage2", "exposure-stage3") or fmt != 1:
         refuse(422, "validation_failed", "that document is not an export of this service")
-    if set(doc) != EXPORT_KEYS:
+    if set(doc) not in (STAGE2_KEYS, EXPORT_KEYS):
         refuse(422, "validation_failed", "the export has the wrong fields")
-    for name in EXPORT_KEYS - {"service", "format", "accepted_day"}:
+    for name in set(doc) - {"service", "format", "accepted_day"}:
         if not isinstance(doc[name], list):
             refuse(422, "validation_failed", f"{name} must be a list")
     accepted = an_int(doc["accepted_day"], "accepted_day", 0)
@@ -741,6 +794,52 @@ def document_state(doc):
                     expected.add((deployment.deployment_id, advisory_id))
     if expected != set(state.exposures):
         refuse(422, "validation_failed", "the exposures are not the ones the state holds")
+
+    if "history" in doc:
+        rebuilt = {}
+        for entry in doc["history"]:
+            if not isinstance(entry, list) or len(entry) != 9:
+                refuse(422, "validation_failed",
+                       "a history row is [deployment, advisory, ecosystem, package, from, "
+                       "to, opened, due, version]")
+            deployment_id = an_id(entry[0], "deployment_id")
+            advisory_id = an_id(entry[1], "advisory_id")
+            segment_key, text = package_key(entry[2:4], "a history row")
+            start = in_past(entry[4], "a history start")
+            end = None if entry[5] is None else in_past(entry[5], "a history end")
+            opened = in_past(entry[6], "opened_day")
+            due = an_int(entry[7], "fix_by", 0)
+            text = entry[8]
+            a_version(text, segment_key[0])
+            advisory = state.advisories.get(advisory_id)
+            if advisory is None or deployment_id not in state.deployments \
+                    or (advisory["ecosystem"], advisory["package"]) != segment_key \
+                    or (end is not None and end < start) or opened > start \
+                    or due != fix_by(opened, advisory["severity"]):
+                refuse(422, "validation_failed", "a history row does not follow")
+            rebuilt.setdefault((deployment_id, advisory_id), []).append(
+                {"from": start, "to": end, "opened": opened, "due": due, "version": text,
+                 "ecosystem": segment_key[0], "package": segment_key[1]})
+        for segments in rebuilt.values():
+            for before, after in zip(segments, segments[1:]):
+                if before["to"] != after["from"]:
+                    refuse(422, "validation_failed", "the history has a gap")
+            if segments[-1]["to"] is not None:
+                refuse(422, "validation_failed", "the history does not reach today")
+        for (deployment_id, advisory_id), exposure in state.exposures.items():
+            segments = rebuilt.get((deployment_id, advisory_id))
+            if not segments or segments[-1]["to"] is not None \
+                    or segments[-1]["version"] != exposure["version"]:
+                refuse(422, "validation_failed", "the history does not match the exposures")
+        state.history = rebuilt
+    else:
+        for (deployment_id, advisory_id), exposure in state.exposures.items():
+            state.history[(deployment_id, advisory_id)] = [
+                {"from": exposure["opened_day"], "to": None,
+                 "opened": exposure["opened_day"], "due": exposure["fix_by"],
+                 "version": exposure["version"], "ecosystem": exposure["ecosystem"],
+                 "package": exposure["package"]}]
+        state.floor = accepted
 
     for plan in doc["plans"]:
         body_object(plan, ("day", "slots", "upgrades"))
@@ -1043,7 +1142,7 @@ class App:
             return self.post_scan(caller, headers, self.path_id(parts[1]), raw)
         if method == "GET" and len(parts) == 2 and parts[0] == "deployments":
             self.need(caller, (OPS, TEAM))
-            return self.get_deployment(caller, self.path_id(parts[1]))
+            return self.get_deployment(caller, self.path_id(parts[1]), query)
         if method == "POST" and len(parts) == 3 and parts[0] == "deployments" \
                 and parts[2] == "changes":
             self.need(caller, (OPS,))
@@ -1053,7 +1152,7 @@ class App:
             return self.get_exposures(caller, query)
         if method == "GET" and parts == ["summary"]:
             self.need(caller, (OPS,))
-            return self.get_summary()
+            return self.get_summary(query)
         if method == "POST" and parts == ["plans"]:
             self.need(caller, (OPS,))
             return self.post_plans(caller, headers, self.json_body(raw))
@@ -1153,6 +1252,11 @@ class App:
                            exposure["opened_day"], exposure["fix_by"]]
                           for (deployment_id, advisory_id), exposure
                           in state.exposures.items()],
+            "history": [[deployment_id, advisory_id, segment["ecosystem"],
+                         segment["package"], segment["from"], segment["to"],
+                         segment["opened"], segment["due"], segment["version"]]
+                        for (deployment_id, advisory_id), segments
+                        in sorted(state.history.items()) for segment in segments],
             "plans": list(state.plans.values()),
             "yanks": [[eco, package, text, day]
                       for (eco, package), found in sorted(state.yanked.items())
@@ -1291,25 +1395,37 @@ class App:
 
     # ---- deployments (spec 8) ----------------------------------------------------------
 
-    def get_deployment(self, caller, deployment_id):
+    def get_deployment(self, caller, deployment_id, query):
         deployment = self.state.deployments.get(deployment_id)
         if deployment is None:
             refuse(404, "not_found", "no such deployment")
         if caller[0] == TEAM and caller[1] != deployment.team_id:
             refuse(404, "not_found", "no such deployment")
+        as_of = query.get("as_of")
+        if as_of:
+            return 200, {"deployment": self.deployment_json(
+                deployment, self.as_of_day(as_of[0]))}
         return 200, {"deployment": self.deployment_json(deployment)}
 
     @staticmethod
-    def deployment_json(deployment):
+    def deployment_json(deployment, day=None):
+        if day is None:
+            criticality, windows = deployment.criticality, list(deployment.windows)
+            runs, last_scan = deployment.runs, deployment.last_scan_day
+        else:
+            criticality, windows = deployment.criticality_on(day), deployment.windows_on(day)
+            runs = deployment.runs_on(day)
+            last_scan = max((when for when, _found in deployment.scans if when <= day),
+                            default=None)
         return {
             "deployment_id": deployment.deployment_id,
             "team_id": deployment.team_id,
-            "criticality": deployment.criticality,
-            "windows": list(deployment.windows),
+            "criticality": criticality,
+            "windows": list(windows),
             "packages": [{"ecosystem": ecosystem, "package": package,
-                          "version": deployment.runs[(ecosystem, package)]}
-                         for ecosystem, package in sorted(deployment.runs)],
-            "last_scan_day": deployment.last_scan_day,
+                          "version": runs[(ecosystem, package)]}
+                         for ecosystem, package in sorted(runs)],
+            "last_scan_day": last_scan,
         }
 
     def post_changes(self, caller, headers, deployment_id, raw):
@@ -1407,6 +1523,10 @@ class App:
                     or not ID_RE.fullmatch(first) or not ID_RE.fullmatch(second):
                 refuse(422, "validation_failed", "after must be <deployment_id>/<advisory_id>")
             after = (first, second)
+        as_of_text = query.get("as_of")
+        as_of = None
+        if as_of_text:
+            as_of = self.as_of_day(as_of_text[0])
         state = self.state
         if wanted is not None:
             deployment = state.deployments.get(wanted) if ID_RE.fullmatch(wanted) else None
@@ -1414,10 +1534,13 @@ class App:
                 refuse(404, "not_found", "no such deployment")
             if caller[0] == TEAM and caller[1] != deployment.team_id:
                 refuse(404, "not_found", "no such deployment")
-        keys = state.sorted_keys()
+        keys = state.sorted_keys() if as_of is None else state.history_keys()
         start = bisect.bisect_left(keys, (wanted, "")) if wanted is not None else 0
         if after is not None:
             start = max(start, bisect.bisect_right(keys, after))
+        if as_of is not None:
+            return 200, self.past_exposures(caller, keys, start, as_of, wanted,
+                                           ecosystem, after, limit)
         rows, shown_via = [], {}
         for index in range(start, len(keys)):
             key = keys[index]
@@ -1456,6 +1579,52 @@ class App:
             if len(rows) > limit:
                 break
         return 200, {"exposures": rows[:limit], "has_more": len(rows) > limit}
+
+    def past_exposures(self, caller, keys, start, as_of, wanted, ecosystem, after, limit):
+        """The exposure list as it stood at the end of day `as_of` (stage 3)."""
+        state = self.state
+        still_open = state.open_at(as_of)
+        rows, shown_via = [], {}
+        for index in range(start, len(keys)):
+            key = keys[index]
+            deployment_id, advisory_id = key
+            if wanted is not None and deployment_id != wanted:
+                if deployment_id > wanted:
+                    break
+                continue
+            deployment = state.deployments.get(deployment_id)
+            if deployment is None:
+                continue
+            if caller[0] == TEAM and deployment.team_id != caller[1]:
+                continue
+            if after is not None and key <= after:
+                continue
+            segment = still_open.get(key)
+            if segment is None:
+                continue
+            if ecosystem is not None and segment["ecosystem"] != ecosystem:
+                continue
+            advisory = state.advisories[advisory_id]
+            found = shown_via.get(deployment_id)
+            if found is None:
+                found = vias_from(state, deployment.runs_on(as_of))
+                shown_via[deployment_id] = found
+            rows.append({
+                "deployment_id": deployment_id,
+                "advisory_id": advisory_id,
+                "ecosystem": segment["ecosystem"],
+                "package": segment["package"],
+                "version": segment["version"],
+                "via": found.get((segment["ecosystem"], segment["package"]), []),
+                "opened_day": segment["opened"],
+                "fix_by": segment["due"],
+                "exploited": advisory["exploited_day"] is not None
+                and advisory["exploited_day"] <= as_of,
+                "overdue": as_of > segment["due"],
+            })
+            if len(rows) > limit:
+                break
+        return {"exposures": rows[:limit], "has_more": len(rows) > limit}
 
     @staticmethod
     def query_one(query, name):
@@ -1541,105 +1710,268 @@ class App:
         return self.guarded(caller, headers, "/freezes", body, run)
 
     def make_plan(self, day, slots):
-        """The policy of spec "A starting policy", with slots counted as "Plans" says.
+        """The policy of spec "A starting policy", with rule 3 of stage 3 and slots as
+        "Plans" counts them.
 
-        Exposures are walked by weight, lower ids first on a tie. An upgrade is the oldest
-        released, non-yanked version that closes the exposure and keeps the plan's slots
-        within `slots`: for a `wren`, `heron` or `crane` package a version already used by
-        the plan costs no further slot, which lets a free upgrade be taken when the slots
-        are otherwise full. Every exposure is walked, so a plan that leaves slots unused
-        leaves them unused for lack of a closing version, as rule 4 demands.
+        Exposures are walked by weight, lower ids first on a tie. An upgrade is added only
+        when the deployment's upgrades carried out together leave every requirement of an
+        upgraded package, and every requirement on one, holding; the version is the oldest
+        closing one that rule 3 allows. A walk that adds nothing takes the first exposure a
+        set of one deployment's upgrades would close, adds the fewest upgrades found, and
+        walks again, so rule 4 never finds a set the plan left unused.
         """
         state = self.state
-        if not slots:
+        if slots <= 0:
             return {"day": day, "slots": slots, "upgrades": []}
         frozen = state.frozen_on(day)
+        weekday = day % 7
+        ladders = {}          # key -> (non-yanked orders sorted, release records)
+        edges = {}            # deployment id -> requirements of what it runs
+
+        def ladder(key):
+            found = ladders.get(key)
+            if found is None:
+                versions = state.releases.get(key, {})
+                gone = state.yanked.get(key, {})
+                found = ([at for at in sorted(versions) if at not in gone], versions)
+                ladders[key] = found
+            return found
+
+        def needs_at(key, at):
+            record = state.releases.get(key, {}).get(at)
+            return () if record is None else record.get("requires", ())
+
+        def edges_for(deployment):
+            found = edges.get(deployment.deployment_id)
+            if found is None:
+                found = []
+                for key, text in deployment.runs.items():
+                    at = order_of(key[0], text)
+                    for one in needs_at(key, at):
+                        found.append((key, (key[0], one["package"]),
+                                      one["low"], one["high"]))
+                edges[deployment.deployment_id] = found
+            return found
+
+        def holds(at, low, high):
+            return (low is None or at >= low) and (high is None or at < high)
+
+        def closing_orders(key, running_at, ranges):
+            """The released, non-yanked orders above `running_at` outside every range."""
+            found, _versions = ladder(key)
+            index = bisect.bisect_right(found, running_at)
+            out = []
+            while index < len(found):
+                at = found[index]
+                if not any(holds(at, one["low"], one["high"]) for one in ranges):
+                    out.append(at)
+                    index += 1
+                    continue
+                escape = None
+                for one in ranges:
+                    if holds(at, one["low"], one["high"]) and one["high"] is not None \
+                            and (escape is None or one["high"] < escape):
+                        escape = one["high"]
+                if escape is None:
+                    break
+                index = bisect.bisect_left(found, escape, index)
+            return out
+
+        used = set()          # the slot keys the plan already takes
+        upgrades = {}         # (deployment_id, key) -> order
+
+        def affordable(key, at):
+            if key[0] == "plain":
+                return len(used) < slots
+            return (key[0], key[1], at) in used or len(used) < slots
+
+        def take(deployment_id, key, at):
+            if key[0] == "plain":
+                used.add(("plain", deployment_id, key, at))
+            else:
+                used.add((key[0], key[1], at))
+            upgrades[(deployment_id, key)] = at
+
+        def moved_of(deployment_id):
+            return {key: at for (found, key), at in upgrades.items()
+                    if found == deployment_id}
+
+        def effective(moved, deployment, key):
+            at = moved.get(key)
+            if at is not None:
+                return at
+            text = deployment.runs.get(key)
+            return None if text is None else order_of(key[0], text)
+
+        def consistent(deployment, moved):
+            """Rule 3, third sentence: every requirement of or on an upgraded package holds
+            once the deployment's upgrades are carried out together."""
+            for holder, dep_key, low, high in edges_for(deployment):
+                if holder in moved or dep_key not in moved:
+                    continue
+                at = effective(moved, deployment, dep_key)
+                if at is None or not holds(at, low, high):
+                    return False
+            for holder, at in moved.items():
+                for one in needs_at(holder, at):
+                    dep_key = (holder[0], one["package"])
+                    found = effective(moved, deployment, dep_key)
+                    if found is None or not holds(found, one["low"], one["high"]):
+                        return False
+            return True
+
         criticality = {deployment_id: deployment.criticality_on(day)
                        for deployment_id, deployment in state.deployments.items()}
-        weekday = day % 7
         ranked = []
         for (deployment_id, advisory_id), exposure in state.exposures.items():
             deployment = state.deployments[deployment_id]
             if weekday not in deployment.windows or deployment_id in frozen:
                 continue
             key = (exposure["ecosystem"], exposure["package"])
-            if key not in deployment.runs:
+            running = deployment.runs.get(key)
+            if running is None:
+                continue
+            running_at = order_of(key[0], running)
+            ranges = state.advisories[advisory_id]["ranges"]
+            if not closing_orders(key, running_at, ranges):
                 continue
             advisory = state.advisories[advisory_id]
             exploited = advisory["exploited_day"] is not None \
                 and advisory["exploited_day"] <= day
             weight = (criticality[deployment_id] * advisory["severity"]
                       * (10 if exploited else 1) * (5 if day > exposure["fix_by"] else 1))
-            ranked.append((-weight, deployment_id, advisory_id, key))
-        ranked.sort()
-        used = set()          # slot keys the plan already takes
-        by_key = {}           # key -> the target orders the plan already uses
-        ladders = {}          # key -> released, non-yanked orders, sorted
-        upgrades = []
-        done = set()          # (deployment, key) the plan already upgrades
-        for _weight, deployment_id, advisory_id, key in ranked:
-            if (deployment_id, key) in done:
-                continue
-            versions = state.releases.get(key)
-            if not versions:
-                continue
-            running = state.deployments[deployment_id].runs.get(key)
-            running_at = None if running is None else order_of(key[0], running)
-            if running_at is None or running_at not in versions:
-                continue
-            ladder = ladders.get(key)
-            if ladder is None:
-                gone = state.yanked.get(key, ())
-                ladder = [at for at in sorted(versions) if at not in gone]
-                ladders[key] = ladder
-            ranges = state.advisories[advisory_id]["ranges"]
-            target = self.first_closing(ladder, running_at, ranges)
-            if target is None:
-                continue
-            plain = key[0] == "plain"
-            if not plain and target in by_key.get(key, ()):
-                chosen = target                     # shares a slot with an earlier upgrade
-            elif len(used) < slots:
-                chosen = target                     # a new slot is still affordable
-            elif not plain:
-                chosen = None
-                for at in sorted(by_key.get(key, ())):
-                    if at > running_at and not inside(at, ranges):
-                        chosen = at
-                        break
-                if chosen is None:
-                    continue
-            else:
-                continue
-            text = versions[chosen]["text"]
-            upgrades.append({"deployment_id": deployment_id, "ecosystem": key[0],
-                             "package": key[1], "version": text})
-            done.add((deployment_id, key))
-            if plain:
-                used.add(("plain", deployment_id, key, chosen))
-            else:
-                used.add((key[0], key[1], chosen))
-                by_key.setdefault(key, set()).add(chosen)
-        return {"day": day, "slots": slots, "upgrades": upgrades}
+            ranked.append(((-weight, deployment_id, advisory_id), key, running_at, ranges))
+        ranked.sort(key=lambda row: row[0])
 
-    @staticmethod
-    def first_closing(ladder, running_at, ranges):
-        """The oldest order above `running_at` that lies outside every range, or None."""
-        index = bisect.bisect_right(ladder, running_at)
-        while index < len(ladder):
-            at = ladder[index]
-            if not inside(at, ranges):
-                return at
-            escape = None
-            for one in ranges:
-                if (one["low"] is None or at >= one["low"]) and \
-                        (one["high"] is None or at < one["high"]):
-                    if one["high"] is not None and (escape is None or one["high"] < escape):
-                        escape = one["high"]
-            if escape is None:
-                return None          # an open-ended range covers everything above
-            index = bisect.bisect_left(ladder, escape, index)
-        return None
+        def try_add(deployment, key, running_at, ranges):
+            for at in closing_orders(key, running_at, ranges):
+                if not affordable(key, at):
+                    return False
+                if consistent(deployment, {**moved_of(deployment.deployment_id), key: at}):
+                    take(deployment.deployment_id, key, at)
+                    return True
+            return False
+
+        by_dep = {}
+        for row in ranked:
+            by_dep.setdefault(row[0][1], []).append(row)
+
+        def walk(deployment_id):
+            """Add every upgrade rule 3 allows, re-walking the deployment's exposures when
+            one is added so an upgrade it needs is not missed."""
+            changed = True
+            deployment = state.deployments[deployment_id]
+            while changed and len(used) < slots:
+                changed = False
+                for _rank, key, running_at, ranges in by_dep.get(deployment_id, ()):
+                    if (deployment_id, key) in upgrades:
+                        continue
+                    if try_add(deployment, key, running_at, ranges):
+                        changed = True
+            return
+
+        walked = set()
+        for row in ranked:
+            deployment_id = row[0][1]
+            if len(used) >= slots:
+                break
+            if deployment_id in walked:
+                continue
+            walked.add(deployment_id)
+            walk(deployment_id)
+
+        def close_set(deployment, key, running_at, ranges):
+            """The fewest upgrades of `deployment` that rule 3 lets the plan add together
+            and that close the exposure, or None."""
+            deployment_id = deployment.deployment_id
+            moved = moved_of(deployment_id)
+            seen = set()
+
+            def newer(package_key):
+                if package_key not in deployment.runs or package_key in moved:
+                    return []
+                base = moved.get(package_key)
+                if base is None:
+                    base = order_of(package_key[0], deployment.runs[package_key])
+                found, _versions = ladder(package_key)
+                return [at for at in found if at > base]
+
+            def priced(chosen):
+                return sum(1 if package_key[0] == "plain"
+                           else (package_key[0], package_key[1], at) not in used
+                           for package_key, at in chosen.items())
+
+            def broken(trial):
+                for holder, dep_key, low, high in edges_for(deployment):
+                    if holder in trial or dep_key not in trial:
+                        continue
+                    at = effective(trial, deployment, dep_key)
+                    if at is None or not holds(at, low, high):
+                        return holder, dep_key, low, high
+                for holder, at in trial.items():
+                    for one in needs_at(holder, at):
+                        dep_key = (holder[0], one["package"])
+                        found = effective(trial, deployment, dep_key)
+                        if found is None or not holds(found, one["low"], one["high"]):
+                            return holder, dep_key, one["low"], one["high"]
+                return None
+
+            def search(chosen):
+                mark = frozenset(chosen.items())
+                if mark in seen:
+                    return None
+                seen.add(mark)
+                if len(used) + priced(chosen) > slots:
+                    return None
+                trial = {**moved, **chosen}
+                problem = broken(trial)
+                if problem is None:
+                    return chosen
+                holder, dep_key, low, high = problem
+                options = [(dep_key, at) for at in newer(dep_key)
+                           if dep_key not in chosen and holds(at, low, high)]
+                options += [(holder, at) for at in newer(holder)
+                            if holder not in chosen]
+                for package_key, at in options:
+                    got = search({**chosen, package_key: at})
+                    if got is not None:
+                        return got
+                return None
+
+            for at in closing_orders(key, running_at, ranges):
+                if not affordable(key, at):
+                    break
+                got = search({key: at})
+                if got is not None:
+                    return got
+            return None
+
+        while len(used) < slots:
+            progress = False
+            for _rank, key, running_at, ranges in ranked:
+                deployment_id = _rank[1]
+                if (deployment_id, key) in upgrades:
+                    continue
+                deployment = state.deployments[deployment_id]
+                found = close_set(deployment, key, running_at, ranges)
+                if not found:
+                    continue
+                for package_key, at in found.items():
+                    take(deployment_id, package_key, at)
+                walk(deployment_id)
+                progress = True
+                break
+            if not progress:
+                break
+
+        answer = []
+        for (deployment_id, key), at in sorted(upgrades.items()):
+            record = state.releases.get(key, {}).get(at)
+            if record is None:
+                continue
+            answer.append({"deployment_id": deployment_id, "ecosystem": key[0],
+                           "package": key[1], "version": record["text"]})
+        return {"day": day, "slots": slots, "upgrades": answer}
 
     def criticality(self, deployment_id, day):
         return self.state.deployments[deployment_id].criticality_on(day)
@@ -1654,8 +1986,11 @@ class App:
 
     # ---- summary (spec 11) -------------------------------------------------------------
 
-    def get_summary(self):
+    def get_summary(self, query):
         state = self.state
+        as_of = query.get("as_of")
+        if as_of:
+            return 200, self.summary_at(self.as_of_day(as_of[0]))
         if state._summary is not None:
             return 200, state._summary
         day = state.accepted
@@ -1676,6 +2011,40 @@ class App:
                           "overdue": overdue, "exploited_open": exploited_open,
                           "risk": risk}
         return 200, state._summary
+
+    def summary_at(self, day):
+        """The summary as it stood at the end of `day` (stage 3, Reading the past)."""
+        state = self.state
+        still_open = state.open_at(day)
+        criticality = {deployment_id: deployment.criticality_on(day)
+                       for deployment_id, deployment in state.deployments.items()}
+        overdue = exploited_open = risk = 0
+        for (deployment_id, advisory_id), segment in still_open.items():
+            advisory = state.advisories[advisory_id]
+            if day > segment["due"]:
+                overdue += 1
+            exploited = advisory["exploited_day"] is not None \
+                and advisory["exploited_day"] <= day
+            if exploited:
+                exploited_open += 1
+            risk += (criticality[deployment_id] * advisory["severity"]
+                     * (10 if exploited else 1) * (5 if day > segment["due"] else 1))
+        return {"day": day, "open_exposures": len(still_open), "overdue": overdue,
+                "exploited_open": exploited_open, "risk": risk}
+
+    def as_of_day(self, text):
+        """A day `as_of` may name: 0 to the highest accepted day, and no earlier than an
+        import's floor (stage 3, Reading the past)."""
+        state = self.state
+        if not isinstance(text, str) or not DAY_RE.fullmatch(text):
+            refuse(422, "validation_failed", "as_of must be a day")
+        day = int(text)
+        if day > state.accepted:
+            refuse(422, "validation_failed", "as_of is after the highest accepted day")
+        if state.floor is not None and day < state.floor:
+            refuse(422, "validation_failed",
+                   "as_of is before the latest day this service imported")
+        return day
 
 
 # --- HTTP --------------------------------------------------------------------------------
