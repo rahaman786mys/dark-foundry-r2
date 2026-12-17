@@ -1392,95 +1392,110 @@ class App:
         return self.guarded(caller, headers, "/plans", body, run)
 
     def make_plan(self, day, slots):
-        """Rules 3 and 4 of spec 1: the upgrades that close the most weight per slot."""
+        """The policy of spec "A starting policy", with slots counted as "Plans" says.
+
+        Exposures are walked by weight, lower ids first on a tie. An upgrade is the oldest
+        released, non-yanked version that closes the exposure and keeps the plan's slots
+        within `slots`: for a `wren`, `heron` or `crane` package a version already used by
+        the plan costs no further slot, which lets a free upgrade be taken when the slots
+        are otherwise full. Every exposure is walked, so a plan that leaves slots unused
+        leaves them unused for lack of a closing version, as rule 4 demands.
+        """
         state = self.state
         if not slots:
             return {"day": day, "slots": slots, "upgrades": []}
-        criticality = {deployment_id: deployment.criticality_on(day)
-                       for deployment_id, deployment in state.deployments.items()}
-        groups = {}   # (deployment, key) -> [(advisory, fix-by day)]
+        frozen = state.frozen_on(day)
+        weight = self.weight
+        ranked = []
         for (deployment_id, advisory_id), exposure in state.exposures.items():
             deployment = state.deployments[deployment_id]
-            if day % 7 not in deployment.windows:
+            if day % 7 not in deployment.windows or deployment_id in frozen:
                 continue
             key = (exposure["ecosystem"], exposure["package"])
-            groups.setdefault((deployment_id, key), []).append(
-                (advisory_id, exposure["fix_by"]))
-        spans = {advisory_id: [(one["low"], one["high"])
-                               for one in advisory["ranges"]]
-                 for advisory_id, advisory in state.advisories.items()}
-        ladders = {}     # key -> sorted orders of its releases
-        candidates = []
-        for (deployment_id, key), held in groups.items():
-            deployment = state.deployments[deployment_id]
-            running = deployment.runs.get(key)
-            running_at = None if running is None else order_of(key[0], running)
-            if running_at is None:
+            if key not in deployment.runs:
                 continue
-            versions = state.releases.get(key, {})
-            if running_at not in versions:
+            ranked.append((-weight(deployment_id, advisory_id, exposure["fix_by"], day),
+                           deployment_id, advisory_id, key))
+        ranked.sort()
+        used = set()          # slot keys the plan already takes
+        by_key = {}           # key -> the target orders the plan already uses
+        ladders = {}          # key -> released, non-yanked orders, sorted
+        upgrades = []
+        done = set()          # (deployment, key) the plan already upgrades
+        for _weight, deployment_id, advisory_id, key in ranked:
+            if (deployment_id, key) in done:
+                continue
+            versions = state.releases.get(key)
+            if not versions:
+                continue
+            running = state.deployments[deployment_id].runs.get(key)
+            running_at = None if running is None else order_of(key[0], running)
+            if running_at is None or running_at not in versions:
                 continue
             ladder = ladders.get(key)
             if ladder is None:
-                ladder = sorted(versions)
+                gone = state.yanked.get(key, ())
+                ladder = [at for at in sorted(versions) if at not in gone]
                 ladders[key] = ladder
-            later = ladder[bisect.bisect_right(ladder, running_at):]
-            if not later:
+            ranges = state.advisories[advisory_id]["ranges"]
+            target = self.first_closing(ladder, running_at, ranges)
+            if target is None:
                 continue
-            probe = {later[-1]}
-            for advisory_id, _fix in held:
-                escape = None
-                for low, high in spans[advisory_id]:
-                    if (low is None or running_at >= low) and \
-                            (high is None or running_at < high):
-                        if high is not None and (escape is None or high < escape):
-                            escape = high
-                if escape is None:
-                    probe.add(later[0])
-                else:
-                    index = bisect.bisect_left(later, escape)
-                    if index < len(later):
-                        probe.add(later[index])
-            held_ids = {advisory_id for advisory_id, _fix in held}
-            best = None
-            for at in probe:
-                closed = 0
-                for advisory_id, fix in held:
-                    if in_spans(at, spans[advisory_id]):
-                        continue
-                    advisory = state.advisories[advisory_id]
-                    exploited = advisory["exploited_day"] is not None \
-                        and advisory["exploited_day"] <= day
-                    closed += (criticality[deployment_id] * advisory["severity"]
-                               * (10 if exploited else 1) * (5 if day > fix else 1))
-                if not closed:
+            plain = key[0] == "plain"
+            if not plain and target in by_key.get(key, ()):
+                chosen = target                     # shares a slot with an earlier upgrade
+            elif len(used) < slots:
+                chosen = target                     # a new slot is still affordable
+            elif not plain:
+                chosen = None
+                for at in sorted(by_key.get(key, ())):
+                    if at > running_at and not inside(at, ranges):
+                        chosen = at
+                        break
+                if chosen is None:
                     continue
-                opened = 0
-                for advisory_id in state.by_package.get(key, ()):
-                    if advisory_id in held_ids:
-                        continue
-                    advisory = state.advisories[advisory_id]
-                    if not in_spans(at, spans[advisory_id]):
-                        continue
-                    exploited = advisory["exploited_day"] is not None \
-                        and advisory["exploited_day"] <= day
-                    opened += criticality[deployment_id] * advisory["severity"] * (
-                        10 if exploited else 1)
-                score = (closed - opened, closed)
-                if best is None or score > best[0] or (score == best[0] and at < best[1]):
-                    best = (score, at)
-            if best is not None:
-                candidates.append((best[0], deployment_id, key[0], key[1],
-                                   versions[best[1]]["text"]))
-        candidates.sort(key=lambda one: (-one[0][0], -one[0][1], one[1], one[2], one[3]))
-        return {"day": day, "slots": slots,
-                "upgrades": [{"deployment_id": deployment_id, "ecosystem": ecosystem,
-                              "package": package, "version": text}
-                             for _score, deployment_id, ecosystem, package, text
-                             in candidates[:slots]]}
+            else:
+                continue
+            text = versions[chosen]["text"]
+            upgrades.append({"deployment_id": deployment_id, "ecosystem": key[0],
+                             "package": key[1], "version": text})
+            done.add((deployment_id, key))
+            if plain:
+                used.add(("plain", deployment_id, key, chosen))
+            else:
+                used.add((key[0], key[1], chosen))
+                by_key.setdefault(key, set()).add(chosen)
+        return {"day": day, "slots": slots, "upgrades": upgrades}
+
+    @staticmethod
+    def first_closing(ladder, running_at, ranges):
+        """The oldest order above `running_at` that lies outside every range, or None."""
+        index = bisect.bisect_right(ladder, running_at)
+        while index < len(ladder):
+            at = ladder[index]
+            if not inside(at, ranges):
+                return at
+            escape = None
+            for one in ranges:
+                if (one["low"] is None or at >= one["low"]) and \
+                        (one["high"] is None or at < one["high"]):
+                    if one["high"] is not None and (escape is None or one["high"] < escape):
+                        escape = one["high"]
+            if escape is None:
+                return None          # an open-ended range covers everything above
+            index = bisect.bisect_left(ladder, escape, index)
+        return None
 
     def criticality(self, deployment_id, day):
         return self.state.deployments[deployment_id].criticality_on(day)
+
+    def weight(self, deployment_id, advisory_id, fix, day):
+        """An open exposure's weight on `day` (spec 11)."""
+        advisory = self.state.advisories[advisory_id]
+        exploited = advisory["exploited_day"] is not None \
+            and advisory["exploited_day"] <= day
+        return (self.criticality(deployment_id, day) * advisory["severity"]
+                * (10 if exploited else 1) * (5 if day > fix else 1))
 
     # ---- summary (spec 11) -------------------------------------------------------------
 
