@@ -484,15 +484,115 @@ class App:
         state.accepted = day
         return 200, {"deployment": self.deployment_json(deployment)}
 
-    # ---- to come -----------------------------------------------------------------------
+    # ---- scans (spec 8) ----------------------------------------------------------------
 
-    def post_scan(self, deployment_id, body):  # pragma: no cover - I2
-        del deployment_id, body
-        refuse(404, "not_found", "no route")
+    def post_scan(self, deployment_id, body):
+        deployment = self.state.deployments.get(deployment_id)
+        if deployment is None:
+            refuse(404, "not_found", "no such deployment")
+        body_object(body, ("day", "packages"))
+        day = a_day(body["day"])
+        listed = body["packages"]
+        if not isinstance(listed, list):
+            refuse(422, "validation_failed", "packages must be a list")
+        running = {}
+        for entry in listed:
+            body_object(entry, ("package", "version"))
+            package = a_package(entry["package"])
+            text = entry["version"]
+            a_version(text)
+            if package in running:
+                refuse(422, "validation_failed", "a package is listed twice")
+            running[package] = text
+        state = self.state
+        if day < state.accepted:
+            refuse(409, "stale_time", "day is behind the highest accepted day")
+        for package, text in running.items():
+            if text not in state.releases.get(package, ()):
+                refuse(409, "unknown_release", f"{package} {text} has not been released")
+        deployment.runs = running
+        deployment.last_scan_day = day
+        deployment.scans.append((day, dict(running)))
+        self.refresh_exposures(deployment, day)
+        state.accepted = day
+        return 200, {"deployment": self.deployment_json(deployment)}
 
-    def get_exposures(self, caller, query):  # pragma: no cover - I2
-        del caller, query
-        refuse(404, "not_found", "no route")
+    def refresh_exposures(self, deployment, day):
+        """Open and close a deployment's exposures from what its latest scan reported."""
+        state = self.state
+        holding = {}
+        for package, text in deployment.runs.items():
+            versions = state.releases.get(package, {})
+            version = versions.get(text)
+            if version is None:
+                continue
+            for advisory_id in state.by_package.get(package, ()):
+                if inside(version, state.advisories[advisory_id]["ranges"]):
+                    holding[advisory_id] = (package, text)
+        for key in [one for one in state.exposures
+                    if one[0] == deployment.deployment_id and one[1] not in holding]:
+            del state.exposures[key]
+        for advisory_id, (_package, text) in holding.items():
+            self.open_exposure(deployment, advisory_id, text, day)
+
+    # ---- the exposure list (spec 9) ----------------------------------------------------
+
+    def get_exposures(self, caller, query):
+        wanted = self.query_one(query, "deployment_id")
+        limit_text = self.query_one(query, "limit")
+        after_text = self.query_one(query, "after")
+        limit = 100
+        if limit_text is not None:
+            if not limit_text.isdigit() or not 1 <= int(limit_text) <= 500:
+                refuse(422, "validation_failed", "limit must be 1 to 500")
+            limit = int(limit_text)
+        after = None
+        if after_text is not None:
+            first, _, second = after_text.partition("/")
+            if not first or not second or "/" in second \
+                    or not ID_RE.fullmatch(first) or not ID_RE.fullmatch(second):
+                refuse(422, "validation_failed", "after must be <deployment_id>/<advisory_id>")
+            after = (first, second)
+        state = self.state
+        if wanted is not None:
+            deployment = state.deployments.get(wanted) if ID_RE.fullmatch(wanted) else None
+            if deployment is None:
+                refuse(404, "not_found", "no such deployment")
+            if caller[0] == TEAM and caller[1] != deployment.team_id:
+                refuse(404, "not_found", "no such deployment")
+        rows = []
+        for key in sorted(state.exposures):
+            deployment_id, advisory_id = key
+            deployment = state.deployments.get(deployment_id)
+            if deployment is None:
+                continue
+            if wanted is not None and deployment_id != wanted:
+                continue
+            if caller[0] == TEAM and deployment.team_id != caller[1]:
+                continue
+            if after is not None and key <= after:
+                continue
+            exposure = state.exposures[key]
+            advisory = state.advisories[advisory_id]
+            rows.append({
+                "deployment_id": deployment_id,
+                "advisory_id": advisory_id,
+                "package": exposure["package"],
+                "version": exposure["version"],
+                "opened_day": exposure["opened_day"],
+                "fix_by": exposure["fix_by"],
+                "exploited": advisory["exploited_day"] is not None,
+                "overdue": state.accepted > exposure["fix_by"],
+            })
+        return 200, {"exposures": rows[:limit], "has_more": len(rows) > limit}
+
+    @staticmethod
+    def query_one(query, name):
+        """A query parameter's first value; an empty one counts as absent."""
+        values = query.get(name)
+        if not values or values[0] == "":
+            return None
+        return values[0]
 
     def get_summary(self):  # pragma: no cover - I3
         refuse(404, "not_found", "no route")
