@@ -43,10 +43,58 @@ def base_url():
         server.server_close()
 
 
+class Running:
+    """A service on a port over a data folder, which can be stopped and started again."""
+
+    def __init__(self, folder):
+        self.folder = str(folder)
+        self.server = None
+        self.clients = []
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def start(self):
+        svc.APP = svc.App(svc.Store(str(pathlib.Path(self.folder) / "state.log")))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), svc.Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.server = server
+        return self
+
+    def client(self, token=None):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        client = httpx.Client(base_url=self.url, timeout=10, headers=headers)
+        self.clients.append(client)
+        return client
+
+    def post(self, client, path, body, key):
+        return client.post(path, json=body, headers={"Idempotency-Key": key})
+
+    def stop(self):
+        for client in self.clients:
+            client.close()
+        self.clients.clear()
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+
+@pytest.fixture
+def stored(tmp_path):
+    """A service whose state is on disk, so it can be restarted."""
+    running = Running(tmp_path).start()
+    yield running
+    running.stop()
+
+
 class Callers:
     """One client per caller of the small fleet."""
 
     def __init__(self, base_url):
+        self._keys = 0
         self.clients = []
         self.feed = self._client(base_url, FEED)
         self.scanner = self._client(base_url, SCANNER)
@@ -61,6 +109,13 @@ class Callers:
 
     def as_token(self, token):
         return self._client(str(self.feed.base_url), token)
+
+    def post(self, client, path, body=None, key=None, **extra):
+        """A POST with a fresh idempotency key unless one is named."""
+        payload = extra.pop("json", body)
+        self._keys += 1
+        return client.post(path, json=payload, headers={
+            "Idempotency-Key": key if key is not None else f"k{self._keys}"}, **extra)
 
     def close(self):
         for client in self.clients:

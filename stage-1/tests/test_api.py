@@ -28,14 +28,14 @@ def test_r1_error_envelope_and_unknown_route(fleet):
 
 
 def test_r1_token_is_checked_before_the_body(fleet):
-    response = fleet.ops.post("/releases", json={"nonsense": True})
+    response = fleet.post(fleet.ops, "/releases", json={"nonsense": True})
     assert response.status_code in (401, 403), response.text
     # ops may not publish, and the token is fine: forbidden before the body
-    error(fleet.ops.post("/releases", json={"nonsense": True}), 403, "forbidden")
+    error(fleet.post(fleet.ops, "/releases", json={"nonsense": True}), 403, "forbidden")
 
 
 def test_r1_path_ids_are_checked_before_the_body(fleet):
-    error(fleet.ops.post("/deployments/nope/changes", json={"nonsense": True}),
+    error(fleet.post(fleet.ops, "/deployments/nope/changes", json={"nonsense": True}),
           404, "not_found")
 
 
@@ -106,17 +106,17 @@ def test_r3_another_teams_deployment_is_not_found(fleet):
 # --- R4: new tokens --------------------------------------------------------------------------
 
 def test_r4_new_token_replaces_the_old_one(fleet):
-    assert fleet.ops.post("/tokens", json={"role": "feed", "token": "feed-2",
+    assert fleet.post(fleet.ops, "/tokens", json={"role": "feed", "token": "feed-2",
                                            "day": 0}).status_code == 200
     error(fleet.feed.post("/releases", json={"package": "libz", "version": "1.0.0",
                                              "day": 0}), 401, "unauthenticated")
     fresh = fleet.as_token("feed-2")
-    assert fresh.post("/releases", json={"package": "libz", "version": "1.0.0",
-                                         "day": 0}).status_code == 201
+    assert fleet.post(fresh, "/releases",
+                      {"package": "libz", "version": "1.0.0", "day": 0}).status_code == 201
 
 
 def test_r4_team_token_answers_its_team(fleet):
-    answer = fleet.ops.post("/tokens", json={"team_id": "t1", "token": "t1-2", "day": 0})
+    answer = fleet.post(fleet.ops, "/tokens", json={"team_id": "t1", "token": "t1-2", "day": 0})
     assert answer.status_code == 200
     assert answer.json()["token"] == {"team_id": "t1", "day": 0}
     assert "t1-2" not in answer.text.replace('"team_id"', "")
@@ -126,23 +126,23 @@ def test_r4_team_token_answers_its_team(fleet):
 
 
 def test_r4_a_token_ever_held_is_taken(fleet):
-    assert fleet.ops.post("/tokens", json={"role": "feed", "token": "feed-2",
+    assert fleet.post(fleet.ops, "/tokens", json={"role": "feed", "token": "feed-2",
                                            "day": 0}).status_code == 200
-    error(fleet.ops.post("/tokens", json={"team_id": "t2", "token": "feed-token",
+    error(fleet.post(fleet.ops, "/tokens", json={"team_id": "t2", "token": "feed-token",
                                           "day": 0}), 409, "token_taken")
-    error(fleet.ops.post("/tokens", json={"role": "feed", "token": "feed-2",
+    error(fleet.post(fleet.ops, "/tokens", json={"role": "feed", "token": "feed-2",
                                           "day": 0}), 409, "token_taken")
 
 
 def test_r4_token_body_shape(fleet):
-    error(fleet.ops.post("/tokens", json={"token": "x", "day": 0}), 422, "validation_failed")
-    error(fleet.ops.post("/tokens", json={"role": "feed", "team_id": "t1", "token": "x",
+    error(fleet.post(fleet.ops, "/tokens", json={"token": "x", "day": 0}), 422, "validation_failed")
+    error(fleet.post(fleet.ops, "/tokens", json={"role": "feed", "team_id": "t1", "token": "x",
                                           "day": 0}), 422, "validation_failed")
-    error(fleet.ops.post("/tokens", json={"role": "ops", "token": "x", "day": 0}),
+    error(fleet.post(fleet.ops, "/tokens", json={"role": "ops", "token": "x", "day": 0}),
           422, "validation_failed")
-    error(fleet.ops.post("/tokens", json={"team_id": "ghost", "token": "x", "day": 0}),
+    error(fleet.post(fleet.ops, "/tokens", json={"team_id": "ghost", "token": "x", "day": 0}),
           404, "not_found")
-    error(fleet.ops.post("/tokens", json={"role": "feed", "token": "", "day": 0}),
+    error(fleet.post(fleet.ops, "/tokens", json={"role": "feed", "token": "", "day": 0}),
           422, "validation_failed")
 
 
@@ -246,3 +246,4 @@ def test_r10_change_validation_and_order(fleet, act):
     error(act.post(fleet.ops, "/deployments/d1/changes", {"day": 1, "criticality": 2}),
           409, "stale_time")
     assert fleet.ops.get("/deployments/d1").json()["deployment"]["criticality"] == 4
+
