@@ -594,12 +594,101 @@ class App:
             return None
         return values[0]
 
-    def get_summary(self):  # pragma: no cover - I3
-        refuse(404, "not_found", "no route")
+    # ---- plans (spec 10) ---------------------------------------------------------------
 
-    def post_plans(self, body):  # pragma: no cover - I3
-        del body
-        refuse(404, "not_found", "no route")
+    def post_plans(self, body):
+        body_object(body, ("day", "slots"))
+        day = a_day(body["day"])
+        slots = an_int(body["slots"], "slots", 0, 1000)
+        state = self.state
+        if day < state.accepted:
+            refuse(409, "stale_time", "day is behind the highest accepted day")
+        if day in state.plans:
+            refuse(409, "already_planned", "that day already has a plan")
+        plan = self.make_plan(day, slots)
+        state.plans[day] = plan
+        state.accepted = day
+        return 201, {"plan": plan}
+
+    def make_plan(self, day, slots):
+        """Rules 3 and 4 of spec 1: the upgrades that close the most weight per slot."""
+        state = self.state
+        groups = {}   # (deployment, package) -> [(advisory, running version)]
+        for (deployment_id, advisory_id), exposure in state.exposures.items():
+            deployment = state.deployments[deployment_id]
+            if day % 7 not in deployment.windows:
+                continue
+            groups.setdefault((deployment_id, exposure["package"]), []).append(
+                (advisory_id, exposure["fix_by"]))
+        candidates = []
+        for (deployment_id, package), held in groups.items():
+            deployment = state.deployments[deployment_id]
+            running = deployment.runs.get(package)
+            if running is None:
+                continue
+            versions = state.releases.get(package, {})
+            current = versions.get(running)
+            if current is None:
+                continue
+            held_ids = {advisory_id for advisory_id, _fix in held}
+            best = None
+            for text, version in versions.items():
+                if version <= current:
+                    continue
+                closed = sum(self.weight(deployment_id, advisory_id, fix, day)
+                             for advisory_id, fix in held
+                             if not inside(version, state.advisories[advisory_id]["ranges"]))
+                if not closed:
+                    continue
+                opened = sum(self.opening_weight(deployment_id, advisory_id, day)
+                             for advisory_id in state.by_package.get(package, ())
+                             if advisory_id not in held_ids
+                             and inside(version, state.advisories[advisory_id]["ranges"]))
+                score = (closed - opened, closed)
+                if best is None or score > best[0] or (score == best[0] and version < best[1]):
+                    best = (score, version, text)
+            if best is not None:
+                candidates.append((best[0], deployment_id, package, best[2]))
+        candidates.sort(key=lambda one: (-one[0][0], -one[0][1], one[1], one[2]))
+        return {"day": day, "slots": slots,
+                "upgrades": [{"deployment_id": deployment_id, "package": package,
+                              "version": text}
+                             for _score, deployment_id, package, text in candidates[:slots]]}
+
+    def criticality(self, deployment_id, day):
+        deployment = self.state.deployments[deployment_id]
+        return [criticality for when, criticality, _windows in deployment.settings
+                if when <= day][-1]
+
+    def weight(self, deployment_id, advisory_id, fix, day):
+        """An open exposure's weight on `day` (spec 11)."""
+        advisory = self.state.advisories[advisory_id]
+        exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
+        return (self.criticality(deployment_id, day) * advisory["severity"]
+                * (10 if exploited else 1) * (5 if day > fix else 1))
+
+    def opening_weight(self, deployment_id, advisory_id, day):
+        """The weight a version would carry if it opened this exposure on `day`."""
+        advisory = self.state.advisories[advisory_id]
+        exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
+        return self.criticality(deployment_id, day) * advisory["severity"] * (
+            10 if exploited else 1)
+
+    # ---- summary (spec 11) -------------------------------------------------------------
+
+    def get_summary(self):
+        state = self.state
+        day = state.accepted
+        overdue = exploited_open = risk = 0
+        for (deployment_id, advisory_id), exposure in state.exposures.items():
+            advisory = state.advisories[advisory_id]
+            if day > exposure["fix_by"]:
+                overdue += 1
+            if advisory["exploited_day"] is not None:
+                exploited_open += 1
+            risk += self.weight(deployment_id, advisory_id, exposure["fix_by"], day)
+        return 200, {"day": day, "open_exposures": len(state.exposures),
+                     "overdue": overdue, "exploited_open": exploited_open, "risk": risk}
 
     def open_exposure(self, deployment, advisory_id, version, day):
         """Open (or refresh) one exposure (spec 9)."""
