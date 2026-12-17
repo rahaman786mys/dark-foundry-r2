@@ -705,21 +705,18 @@ class App:
         if method == "POST" and len(parts) == 3 and parts[0] == "advisories" \
                 and parts[2] == "exploited":
             self.need(caller, (FEED,))
-            return self.post_exploited(caller, headers, self.path_id(parts[1]),
-                                       self.json_body(raw))
+            return self.post_exploited(caller, headers, self.path_id(parts[1]), raw)
         if method == "POST" and len(parts) == 3 and parts[0] == "deployments" \
                 and parts[2] == "scans":
             self.need(caller, (SCANNER,))
-            return self.post_scan(caller, headers, self.path_id(parts[1]),
-                                  self.json_body(raw))
+            return self.post_scan(caller, headers, self.path_id(parts[1]), raw)
         if method == "GET" and len(parts) == 2 and parts[0] == "deployments":
             self.need(caller, (OPS, TEAM))
             return self.get_deployment(caller, self.path_id(parts[1]))
         if method == "POST" and len(parts) == 3 and parts[0] == "deployments" \
                 and parts[2] == "changes":
             self.need(caller, (OPS,))
-            return self.post_changes(caller, headers, self.path_id(parts[1]),
-                                     self.json_body(raw))
+            return self.post_changes(caller, headers, self.path_id(parts[1]), raw)
         if method == "GET" and parts == ["exposures"]:
             self.need(caller, (OPS, TEAM))
             return self.get_exposures(caller, query)
@@ -916,10 +913,11 @@ class App:
             refuse(404, "not_found", "no such advisory")
         return 200, {"advisory": public_advisory(record)}
 
-    def post_exploited(self, caller, headers, advisory_id, body):
+    def post_exploited(self, caller, headers, advisory_id, raw):
         record = self.state.advisories.get(advisory_id)
         if record is None:
             refuse(404, "not_found", "no such advisory")
+        body = self.json_body(raw)
         body_object(body, ("day",))
         day = a_day(body["day"])
 
@@ -959,10 +957,11 @@ class App:
             "last_scan_day": deployment.last_scan_day,
         }
 
-    def post_changes(self, caller, headers, deployment_id, body):
+    def post_changes(self, caller, headers, deployment_id, raw):
         deployment = self.state.deployments.get(deployment_id)
         if deployment is None:
             refuse(404, "not_found", "no such deployment")
+        body = self.json_body(raw)
         body_object(body, ("day",), ("criticality", "windows"))
         if "criticality" not in body and "windows" not in body:
             refuse(422, "validation_failed", "a change needs criticality or windows")
@@ -988,10 +987,11 @@ class App:
 
     # ---- scans (spec 8) ----------------------------------------------------------------
 
-    def post_scan(self, caller, headers, deployment_id, body):
+    def post_scan(self, caller, headers, deployment_id, raw):
         deployment = self.state.deployments.get(deployment_id)
         if deployment is None:
             refuse(404, "not_found", "no such deployment")
+        body = self.json_body(raw)
         body_object(body, ("day", "packages"))
         day = a_day(body["day"])
         listed = body["packages"]

@@ -39,6 +39,21 @@ def test_r1_path_ids_are_checked_before_the_body(fleet):
           404, "not_found")
 
 
+def test_r1_path_ids_are_checked_before_a_body_that_cannot_be_parsed(fleet, act):
+    """The 404 for an unknown id must not wait for the JSON parse to succeed."""
+    assert act.release("1.0.0").status_code == 201
+    assert act.advise("A1").status_code == 201
+    for client, path in ((fleet.scanner, "/deployments/nope/scans"),
+                         (fleet.feed, "/advisories/NOPE/exploited"),
+                         (fleet.ops, "/deployments/nope/changes")):
+        answer = client.post(path, content=b"{bad", headers={
+            "Idempotency-Key": "broken", "Content-Type": "application/json"})
+        error(answer, 404, "not_found")
+    # the same unparseable body on a known id is the body's failure, not the id's
+    error(fleet.ops.post("/deployments/d1/changes", content=b"{bad", headers={
+        "Idempotency-Key": "broken-2"}), 422, "validation_failed")
+
+
 # --- R2: reset ----------------------------------------------------------------------------
 
 def test_r2_reset_validation_keeps_the_previous_state(any_client, fleet):
