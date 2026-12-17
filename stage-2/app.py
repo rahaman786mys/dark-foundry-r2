@@ -56,8 +56,78 @@ def plain_order(text):
     return tuple(int(part) for part in found.groups())
 
 
-ORDERS = {"plain": plain_order, "wren": plain_order, "heron": plain_order,
-          "crane": plain_order}
+WREN_TEXT = re.compile(
+    rf"({NUMBER})\.({NUMBER})\.({NUMBER})"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?")
+HERON_TEXT = re.compile(
+    rf"(?:({NUMBER})!)?({NUMBER}(?:\.{NUMBER}){{0,4}})"
+    rf"(?:(a|b|rc)({NUMBER})|\.(post|dev)({NUMBER}))?")
+CRANE_TEXT = re.compile(
+    rf"(?:({NUMBER}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?")
+CRANE_LONG_RUN = re.compile(r"[0-9]{10}")
+HERON_RANKS = {"dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, "post": 5}
+
+
+def wren_order(text):
+    """`MAJOR.MINOR.PATCH[-pre][+build]`, compared as spec "wren" says."""
+    found = WREN_TEXT.fullmatch(text)
+    if not found:
+        raise ValueError(f"not a wren version: {text!r}")
+    core = tuple(int(part) for part in found.groups()[:3])
+    pre = found.group(4)
+    if pre is None:
+        return core, 1, ()
+    identifiers = []
+    for identifier in pre.split("."):
+        if identifier.isdigit():
+            if not re.fullmatch(NUMBER, identifier):
+                raise ValueError(f"not a wren version: {text!r}")
+            identifiers.append((1, int(identifier)))
+        else:
+            identifiers.append((0, identifier))
+    return core, 0, tuple(identifiers)
+
+
+def heron_order(text):
+    """`[epoch!]release[suffix]`, compared as spec "heron" says."""
+    found = HERON_TEXT.fullmatch(text)
+    if not found:
+        raise ValueError(f"not a heron version: {text!r}")
+    epoch, release, pre, pre_n, other, other_n = found.groups()
+    numbers = [int(part) for part in release.split(".")]
+    numbers += [0] * (5 - len(numbers))
+    kind, number = (pre, pre_n) if pre else (other, other_n)
+    return int(epoch or 0), tuple(numbers), HERON_RANKS[kind], int(number or 0)
+
+
+def _crane_letters(letters):
+    """A non-digit run: `~` < end < letters < `.` < `+`, letters as strings."""
+    weights = [-1 if char == "~" else 300 if char == "." else 301 if char == "+"
+               else ord(char) for char in letters]
+    return tuple(weights + [0])          # the end of the run sorts after `~`
+
+
+def _crane_part(text):
+    """A crane part as alternating non-digit, digit runs from the left."""
+    runs = []
+    for letters, digits in re.findall(r"([^0-9]*)([0-9]*)", text):
+        if letters or digits:
+            runs.append((_crane_letters(letters), int(digits or 0)))
+    return (*runs, (_crane_letters(""), 0))      # the end of the part, as a run of its own
+
+
+def crane_order(text):
+    """`[epoch:]upstream[-revision]`, compared as spec "crane" says."""
+    found = CRANE_TEXT.fullmatch(text)
+    if not found or CRANE_LONG_RUN.search(text):
+        raise ValueError(f"not a crane version: {text!r}")
+    epoch, upstream, revision = found.groups()
+    return int(epoch or 0), _crane_part(upstream), _crane_part(revision or "0")
+
+
+ORDERS = {"plain": plain_order, "wren": wren_order, "heron": heron_order,
+          "crane": crane_order}
 
 
 @functools.lru_cache(maxsize=16384)
