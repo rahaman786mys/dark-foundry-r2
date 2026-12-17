@@ -34,6 +34,13 @@ PLAIN_TEXT = re.compile(rf"({NUMBER})\.({NUMBER})\.({NUMBER})")
 # spec 9: severity floor -> days from opening to the fix-by day
 FIX_DAYS = ((90, 7), (70, 30), (40, 90), (0, 180))
 
+# The plan search's state budgets: a hostile requirement graph cannot run it long. The
+# rule-4 search is exact under its budget; when it runs out the plan spends its remaining
+# slots instead (see make_plan), so rule 4 never asks whether a set was missed.
+RULE_FOUR_NODES = 20_000      # states the exact rule-4 search may visit in one plan
+RULE_FOUR_SET_NODES = 2_000   # states one exposure's closing set may visit
+FILL_NODES = 20_000           # states the slot-filling fallback may visit
+
 FEED, SCANNER, OPS, TEAM = "feed", "scanner", "ops", "team"
 
 
@@ -1102,6 +1109,11 @@ class App:
     # ---- entry point -------------------------------------------------------------------
 
     def dispatch(self, method, path, query, headers, raw):
+        parts = [part for part in path.split("/") if part]
+        if parts == ["health"]:
+            if method != "GET":
+                refuse(405, "method_not_allowed", "use GET")
+            return 200, {"status": "ok"}
         with self.lock:
             return self._dispatch(method, path, query, headers, raw)
 
@@ -1707,7 +1719,7 @@ class App:
 
         return self.guarded(caller, headers, "/freezes", body, run)
 
-    def make_plan(self, day, slots):
+    def make_plan(self, day, slots, node_budget=None):
         """The policy of spec "A starting policy", with rule 3 of stage 3 and slots as
         "Plans" counts them.
 
@@ -1893,62 +1905,141 @@ class App:
             walked.add(deployment_id)
             walk(deployment_id)
 
-        def close_set(deployment, key, closers):
-            """The fewest upgrades of `deployment` that rule 3 lets the plan add together
-            and that close the exposure, or None."""
-            deployment_id = deployment.deployment_id
-            moved = moved_of(deployment_id)
-            seen = set()
-            newer_cache = {}
+        above_cache = {}
+        safe_cache = {}
+        search_purse = {"nodes": 0, "cap": node_budget or RULE_FOUR_NODES, "spent": False}
+        fill_purse = {"nodes": 0, "cap": FILL_NODES, "spent": False}
 
-            def newer(package_key):
-                if package_key in newer_cache:
-                    return newer_cache[package_key]
-                if package_key not in deployment.runs or package_key in moved:
-                    newer_cache[package_key] = []
-                    return []
-                base = order_of(package_key[0], deployment.runs[package_key])
-                found, _versions = ladder(package_key)
-                newer_cache[package_key] = [at for at in found if at > base]
-                return newer_cache[package_key]
+        def above(deployment, key):
+            """The released, non-yanked orders above the version the deployment runs."""
+            found = above_cache.get((deployment.deployment_id, key))
+            if found is None:
+                if key not in deployment.runs:
+                    found = ()
+                else:
+                    base = order_of(key[0], deployment.runs[key])
+                    orders, _versions = ladder(key)
+                    found = tuple(orders[bisect.bisect_right(orders, base):])
+                above_cache[(deployment.deployment_id, key)] = found
+            return found
 
-            def priced(chosen):
-                return sum(1 if package_key[0] == "plain"
-                           else (package_key[0], package_key[1], at) not in used
-                           for package_key, at in chosen.items())
+        def newer(deployment, key):
+            if key in moved_of(deployment.deployment_id):
+                return ()
+            return above(deployment, key)
 
-            def search(chosen):
+        def covered(key, at):
+            """Whether a known advisory's range covers `at` (an upgrade would open an
+            exposure)."""
+            found = safe_cache.get((key, at))
+            if found is None:
+                found = any(holds(at, one["low"], one["high"])
+                            for advisory_id in state.by_package.get(key, ())
+                            for one in state.advisories[advisory_id]["ranges"])
+                safe_cache[(key, at)] = found
+            return found
+
+        def requirement_on(holder, at, dep_key):
+            """The requirement `holder`'s release at `at` puts on `dep_key`, or None."""
+            record = state.releases.get(holder, {}).get(at)
+            if record is None:
+                return None
+            for one in record.get("requires", ()):
+                if (holder[0], one["package"]) == dep_key:
+                    return one["low"], one["high"]
+            return None
+
+        def satisfiable(deployment, dep_key, low, high):
+            """Whether some released, non-yanked version newer than the one the deployment
+            runs lies in [low, high): the only versions rule 3 lets a plan move to."""
+            if dep_key not in deployment.runs:
+                return False
+            orders, _versions = ladder(dep_key)
+            index = bisect.bisect_right(
+                orders, order_of(dep_key[0], deployment.runs[dep_key]))
+            if low is not None:
+                index = max(index, bisect.bisect_left(orders, low))
+            return index < len(orders) and (high is None or orders[index] < high)
+
+        def priced(chosen):
+            return sum(1 if key[0] == "plain"
+                       else (key[0], key[1], at) not in used
+                       for key, at in chosen.items())
+
+        dead = {}             # deployment -> requirements no choice can ever satisfy
+
+        def repair(deployment, seed, seen, cap, purse):
+            """A set of upgrades, starting from `seed`, that rule 3 allows the plan to add
+            together, or None. Bounded: `cap` states for this call and the plan's shared
+            node budget, so a hostile requirement graph cannot run the plan long."""
+            local = [0]
+
+            def step(chosen):
+                if purse["spent"]:
+                    return None
+                purse["nodes"] += 1
+                if purse["nodes"] > purse["cap"]:
+                    purse["spent"] = True
+                    return None
+                local[0] += 1
+                if local[0] > cap:
+                    return None
                 mark = frozenset(chosen.items())
                 if mark in seen:
                     return None
                 seen.add(mark)
                 if len(used) + priced(chosen) > slots:
                     return None
-                trial = {**moved, **chosen}
+                trial = {**moved_of(deployment.deployment_id), **chosen}
                 problem = violation(deployment, trial)
                 if problem is None:
                     return chosen
                 holder, dep_key, low, high = problem
-                options = [(dep_key, at) for at in newer(dep_key)
+                at_holder = effective(trial, deployment, holder)
+                mark = (holder, at_holder, dep_key, low, high)
+                known = dead.setdefault(deployment.deployment_id, set())
+                if mark in known:
+                    return None
+                # A requirement no released version can satisfy is dead: moving the required
+                # package cannot mend it, and a newer holder that still asks the impossible
+                # is no better. Recording that keeps a deep infeasible chain cheap.
+                options = [(dep_key, at) for at in newer(deployment, dep_key)
                            if dep_key not in chosen and holds(at, low, high)]
-                options += [(holder, at) for at in newer(holder)
-                            if holder not in chosen]
+                movable = holder not in chosen
+                if movable:
+                    for at in newer(deployment, holder):
+                        wanted = requirement_on(holder, at, dep_key)
+                        if wanted is None or satisfiable(deployment, dep_key,
+                                                         wanted[0], wanted[1]):
+                            options.append((holder, at))
+                if not options:
+                    if movable:
+                        known.add(mark)
+                    return None
                 for package_key, at in options:
-                    got = search({**chosen, package_key: at})
+                    got = step({**chosen, package_key: at})
                     if got is not None:
                         return got
                 return None
 
+            return step(seed)
+
+        def close_set(deployment, key, closers):
+            """The fewest upgrades of `deployment` that rule 3 lets the plan add together
+            and that close the exposure, or None."""
             for at in closers:
                 if not affordable(key, at):
-                    break
-                got = search({key: at})
+                    return None
+                if search_purse["spent"]:
+                    return None
+                got = repair(deployment, {key: at}, set(), RULE_FOUR_SET_NODES,
+                             search_purse)
                 if got is not None:
                     return got
             return None
 
         failures = set()      # a set search that failed stays failed: the plan only grows
-        while len(used) < slots:
+        while len(used) < slots and not search_purse["spent"]:
             progress = False
             for _rank, key, _running_at, closers in ranked:
                 deployment_id = _rank[1]
@@ -1969,6 +2060,34 @@ class App:
                 break
             if not progress:
                 break
+
+        if search_purse["spent"] and len(used) < slots:
+            # The exact rule-4 search hit its budget, so the plan cannot claim that no set
+            # is left. Spend the remaining slots on upgrades rule 3 allows anyway, oldest
+            # version outside every known advisory range first: a plan that uses `slots`
+            # never makes rule 4 ask the question. Each call is bounded like the search.
+            for deployment_id in sorted(state.deployments):
+                if len(used) >= slots or fill_purse["spent"]:
+                    break
+                deployment = state.deployments[deployment_id]
+                if weekday not in deployment.windows or deployment_id in frozen:
+                    continue
+                for key in sorted(deployment.runs):
+                    if len(used) >= slots or fill_purse["spent"]:
+                        break
+                    if (deployment_id, key) in upgrades:
+                        continue
+                    choices = sorted(above(deployment, key),
+                                     key=lambda at: (covered(key, at), at))[:4]
+                    for at in choices:
+                        if not affordable(key, at):
+                            break
+                        got = repair(deployment, {key: at}, set(),
+                                     RULE_FOUR_SET_NODES, fill_purse)
+                        if got is not None:
+                            for package_key, target in got.items():
+                                take(deployment_id, package_key, target)
+                            break
 
         answer = []
         for (deployment_id, key), at in sorted(upgrades.items()):

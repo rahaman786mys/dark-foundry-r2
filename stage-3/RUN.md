@@ -18,3 +18,7 @@ load, and reads the fleet only after the ops token is entered.
 Stage 3 adds `requires` on releases, `via` on exposures, plan rules 3 and 4 with
 requirements, and `as_of` reads of deployments, exposures and the summary. `POST
 /_test/import` still takes a stage-1 or stage-2 export.
+
+The plan's rule-4 set search is bounded (20,000 states per plan, 2,000 per exposure); if
+that bound is reached the plan spends its remaining slots on upgrades rule 3 allows rather
+than claim no set is left.
