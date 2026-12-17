@@ -259,6 +259,46 @@ def a_ranges(value, ecosystem=DEFAULT_ECOSYSTEM):
     return out
 
 
+def a_requires(value, ecosystem, own_package):
+    """A release's `requires`: up to 10 requirements, each another package of its
+    ecosystem, each package named at most once (stage 3, Requirements)."""
+    if not isinstance(value, list):
+        refuse(422, "validation_failed", "requires must be a list")
+    if len(value) > 10:
+        refuse(422, "validation_failed", "requires holds at most 10 requirements")
+    seen, out = set(), []
+    for item in value:
+        body_object(item, ("package", "range"))
+        package = a_package(item["package"])
+        if package == own_package:
+            refuse(422, "validation_failed", "a release cannot require its own package")
+        if package in seen:
+            refuse(422, "validation_failed", "a release requires a package at most once")
+        seen.add(package)
+        one = a_ranges([item["range"]], ecosystem)[0]
+        out.append({"package": package, "introduced": one["introduced"],
+                    "fixed": one["fixed"], "low": one["low"], "high": one["high"]})
+    return out
+
+
+def shown_requires(requires):
+    """A release's requirements as its record and its export name them."""
+    return [{"package": one["package"],
+             "range": {"introduced": one["introduced"], "fixed": one["fixed"]}}
+            for one in requires]
+
+
+def internal_requires(ecosystem, shown):
+    """A release's requirements with their bounds ready to compare, in its ecosystem."""
+    out = []
+    for one in shown or ():
+        low, high = one["range"]["introduced"], one["range"]["fixed"]
+        out.append({"package": one["package"], "introduced": low, "fixed": high,
+                    "low": None if low is None else order_of(ecosystem, low),
+                    "high": None if high is None else order_of(ecosystem, high)})
+    return out
+
+
 def fix_by(opened_day, severity):
     """An exposure's fix-by day (spec 9)."""
     return opened_day + next(days for floor, days in FIX_DAYS if severity >= floor)
@@ -288,6 +328,7 @@ class Deployment:
         self.runs = {}                                      # (ecosystem, package) -> text
         self.last_scan_day = None
         self.scans = []                                     # [(day, {(eco, package): text})]
+        self.via = None                                     # cached top-level map
 
     @property
     def criticality(self):
@@ -413,6 +454,38 @@ def refresh_exposures(state, deployment, day):
         open_exposure(state, deployment, advisory_id, key, text, day)
 
 
+def requirements_of(state, key, text):
+    """What the release of `key` that `text` is the same version as requires."""
+    released = state.releases.get(key, {}).get(order_of(key[0], text))
+    return () if released is None else released.get("requires", ())
+
+
+def via_map(state, deployment):
+    """For each package the deployment runs, the top-level packages that reach it
+    (stage 3, Top-level packages), by package name, sorted."""
+    if deployment.via is not None:
+        return deployment.via
+    running = deployment.runs
+    edges = {}
+    for key, text in running.items():
+        edges[key] = [(key[0], one["package"])
+                      for one in requirements_of(state, key, text)
+                      if (key[0], one["package"]) in running]
+    required = {dep for found in edges.values() for dep in found}
+    reached = {key: set() for key in running}
+    for top in sorted(set(running) - required):
+        seen, stack = set(), [top]
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            reached[key].add(top[1])
+            stack.extend(edges[key])
+    deployment.via = {key: sorted(names) for key, names in reached.items()}
+    return deployment.via
+
+
 def make_state(body):
     """A whole new state from a reset body; raises before anything is replaced."""
     body_object(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
@@ -491,7 +564,7 @@ def document_state(doc):
     if service == "exposure-stage1" and fmt == 1 and set(doc) == EXPORT_KEYS - {
             "yanks", "freezes"}:
         doc = stage1_document(doc)
-    elif service != "exposure-stage2" or fmt != 1:
+    elif service not in ("exposure-stage2", "exposure-stage3") or fmt != 1:
         refuse(422, "validation_failed", "that document is not an export of this service")
     if set(doc) != EXPORT_KEYS:
         refuse(422, "validation_failed", "the export has the wrong fields")
@@ -544,16 +617,17 @@ def document_state(doc):
         return (ecosystem, package), entry[2] if len(entry) == 3 else None
 
     for entry in doc["releases"]:
-        if not isinstance(entry, list) or len(entry) != 4:
+        if not isinstance(entry, list) or len(entry) not in (4, 5):
             refuse(422, "validation_failed",
-                   "a release is [ecosystem, package, version, day]")
+                   "a release is [ecosystem, package, version, day, requires]")
         key, text = package_key(entry[:3], "a release")
         at = a_version(text, key[0])
         day = in_past(entry[3], "a release day")
+        requires = a_requires(entry[4] if len(entry) == 5 else [], key[0], key[1])
         versions = state.releases.setdefault(key, {})
         if at in versions:
             refuse(422, "validation_failed", "a release appears twice")
-        versions[at] = {"text": text, "day": day}
+        versions[at] = {"text": text, "day": day, "requires": requires}
     for entry in doc["advisories"]:
         body_object(entry, ("advisory_id", "ecosystem", "package", "ranges", "severity",
                             "likelihood", "published_day", "exploited_day"))
@@ -741,7 +815,9 @@ def apply_op(state, op):
     if kind == "release":
         key = (op["ecosystem"], op["package"])
         at = order_of(key[0], op["version"])
-        state.releases.setdefault(key, {})[at] = {"text": op["version"], "day": op["day"]}
+        state.releases.setdefault(key, {})[at] = {
+            "text": op["version"], "day": op["day"],
+            "requires": internal_requires(key[0], op.get("requires", []))}
     elif kind == "advisory":
         record = internal_advisory(op["record"])
         state.advisories[record["advisory_id"]] = record
@@ -757,6 +833,7 @@ def apply_op(state, op):
     elif kind == "scan":
         deployment = state.deployments[op["deployment_id"]]
         deployment.runs = {(eco, package): text for eco, package, text in op["packages"]}
+        deployment.via = None
         deployment.last_scan_day = op["day"]
         deployment.scans.append((op["day"], dict(deployment.runs)))
         refresh_exposures(state, deployment, op["day"])
@@ -1047,7 +1124,7 @@ class App:
         """A document from which this service's whole state can be restored (spec 13)."""
         state = self.state
         return {
-            "service": "exposure-stage2",
+            "service": "exposure-stage3",
             "format": 1,
             "teams": [{"team_id": team_id, "token": token}
                       for team_id, token in state.teams.items()],
@@ -1066,7 +1143,8 @@ class App:
                                   for (eco, package), text in sorted(found.items())]]
                            for day, found in deployment.scans]}
                 for deployment in state.deployments.values()],
-            "releases": [[eco, package, released["text"], released["day"]]
+            "releases": [[eco, package, released["text"], released["day"],
+                          shown_requires(released.get("requires", []))]
                          for (eco, package), versions in sorted(state.releases.items())
                          for _at, released in sorted(versions.items())],
             "advisories": [public_advisory(record) for record in state.advisories.values()],
@@ -1132,12 +1210,13 @@ class App:
     # ---- releases (spec 6) -------------------------------------------------------------
 
     def post_releases(self, caller, headers, body):
-        body_object(body, ("package", "version", "day"), ("ecosystem",))
+        body_object(body, ("package", "version", "day"), ("ecosystem", "requires"))
         ecosystem = an_ecosystem(body.get("ecosystem"))
         package = a_package(body["package"])
         at = a_version(body["version"], ecosystem)
         text = body["version"]
         day = a_day(body["day"])
+        requires = a_requires(body.get("requires", []), ecosystem, package)
         key = (ecosystem, package)
 
         def run():
@@ -1146,9 +1225,11 @@ class App:
                 refuse(409, "stale_time", "day is behind the highest accepted day")
             if at in state.releases.get(key, {}):
                 refuse(409, "already_released", "that version is already released")
-            record = {"ecosystem": ecosystem, "package": package, "version": text, "day": day}
+            record = {"ecosystem": ecosystem, "package": package, "version": text, "day": day,
+                      "requires": shown_requires(requires)}
             return ({"op": "release", "ecosystem": ecosystem, "package": package,
-                     "version": text, "day": day}, 201, {"release": record})
+                     "version": text, "day": day, "requires": shown_requires(requires)},
+                    201, {"release": record})
 
         return self.guarded(caller, headers, "/releases", body, run)
 
@@ -1337,7 +1418,7 @@ class App:
         start = bisect.bisect_left(keys, (wanted, "")) if wanted is not None else 0
         if after is not None:
             start = max(start, bisect.bisect_right(keys, after))
-        rows = []
+        rows, shown_via = [], {}
         for index in range(start, len(keys)):
             key = keys[index]
             deployment_id, advisory_id = key
@@ -1356,12 +1437,17 @@ class App:
             if ecosystem is not None and exposure["ecosystem"] != ecosystem:
                 continue
             advisory = state.advisories[advisory_id]
+            found = shown_via.get(deployment_id)
+            if found is None:
+                found = via_map(state, deployment)
+                shown_via[deployment_id] = found
             rows.append({
                 "deployment_id": deployment_id,
                 "advisory_id": advisory_id,
                 "ecosystem": exposure["ecosystem"],
                 "package": exposure["package"],
                 "version": exposure["version"],
+                "via": found.get((exposure["ecosystem"], exposure["package"]), []),
                 "opened_day": exposure["opened_day"],
                 "fix_by": exposure["fix_by"],
                 "exploited": advisory["exploited_day"] is not None,
