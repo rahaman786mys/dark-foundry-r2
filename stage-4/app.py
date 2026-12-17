@@ -28,6 +28,7 @@ SCHEMA = 1
 STAGE2_FORMAT = "exposure.stage-2"
 STAGE1_FORMAT = "exposure.stage-1"
 STAGE3_FORMAT = "exposure.stage-3"
+CARRIED_STAGES = ("exposure-stage2", "exposure-stage3")   # this repository's own exports
 
 STATUS = {
     "validation_failed": 422,
@@ -1464,6 +1465,163 @@ def state_from_stage3(document) -> dict:
     return state
 
 
+def state_from_carried(document) -> dict:
+    """A stage-2 or stage-3 export as this repository's own service writes it (stage 4,
+    Upgrades).
+
+    Its document says `"service": "exposure-stage2"` or `"exposure-stage3"` and
+    `"format": 1`, and its rows are lists of positions rather than named objects. Its
+    advisories were never amended, withdrawn or exploited late, it holds no acceptances,
+    and it records no acceptance order, so the carried state is rebuilt from the scans,
+    publications, changes and plans it names, ordered by day and then by the order the
+    document lists them.
+    """
+    object_of(document)
+    names = ("service", "format", "teams", "tokens", "deployments", "releases",
+             "advisories", "exposures", "plans", "yanks", "freezes", "accepted_day",
+             "idempotency")
+    strict(document, names + ("history",))
+    required(document, *names)
+    check(document["service"] in CARRIED_STAGES and document["format"] == 1)
+    highest = one_day(document["accepted_day"])
+
+    roles = {"feed": [], "scanner": [], "ops": []}
+    spent = []
+    check(isinstance(document["tokens"], list))
+    for row in document["tokens"]:
+        object_of(row)
+        strict(row, ("token", "kind", "team_id"))
+        required(row, "token", "kind", "team_id")
+        token, kind = one_token(row["token"]), row["kind"]
+        if kind == "team":
+            one_id(row["team_id"])
+            spent.append(token)
+        else:
+            check(kind in roles and row["team_id"] is None)
+            roles[kind].append(token)
+            spent.append(token)
+    check(all(len(roles[kind]) == 1 for kind in roles))
+    teams = []
+    check(isinstance(document["teams"], list))
+    for row in document["teams"]:
+        object_of(row)
+        strict(row, ("team_id", "token"))
+        required(row, "team_id", "token")
+        teams.append({"team_id": one_id(row["team_id"]),
+                      "token": one_token(row["token"])})
+
+    deployments, scans = [], []
+    check(isinstance(document["deployments"], list))
+    for row in document["deployments"]:
+        object_of(row)
+        strict(row, ("deployment_id", "team_id", "settings", "runs", "last_scan_day",
+                     "scans"))
+        required(row, "deployment_id", "team_id", "settings", "scans")
+        settings = row["settings"]
+        check(isinstance(settings, list) and settings)
+        check(isinstance(settings[0], list) and len(settings[0]) == 3)
+        check(one_day(settings[0][0]) == 0)
+        changes = []
+        for index, one in enumerate(settings):
+            check(isinstance(one, list) and len(one) == 3)
+            changes.append([one_day(one[0]), index, one_criticality(one[1]),
+                            one_windows(one[2])])
+        deployment_id = one_id(row["deployment_id"])
+        deployments.append({"deployment_id": deployment_id,
+                            "team_id": one_id(row["team_id"]),
+                            "criticality": one_criticality(settings[-1][1]),
+                            "windows": one_windows(settings[-1][2]),
+                            "changes": changes})
+        check(isinstance(row["scans"], list))
+        for scan in row["scans"]:
+            check(isinstance(scan, list) and len(scan) == 2)
+            check(isinstance(scan[1], list))
+            packages = []
+            for item in scan[1]:
+                check(isinstance(item, list) and len(item) == 3)
+                ecosystem = one_ecosystem(item[0])
+                packages.append({"ecosystem": ecosystem,
+                                 "package": one_package(item[1]),
+                                 "version": one_version(ecosystem, item[2])})
+            scans.append({"deployment_id": deployment_id, "day": one_day(scan[0]),
+                          "packages": packages})
+
+    releases = []
+    check(isinstance(document["releases"], list))
+    for row in document["releases"]:
+        check(isinstance(row, list) and len(row) in (4, 5))
+        ecosystem = one_ecosystem(row[0])
+        one_day(row[3])
+        releases.append({"ecosystem": ecosystem, "package": one_package(row[1]),
+                         "version": one_version(ecosystem, row[2]),
+                         "requires": row[4] if len(row) == 5 else []})
+
+    advisories = []
+    check(isinstance(document["advisories"], list))
+    for row in document["advisories"]:
+        object_of(row)
+        names = ("advisory_id", "ecosystem", "package", "ranges", "severity",
+                 "likelihood", "published_day", "exploited_day")
+        strict(row, names)
+        required(row, *names)
+        advisories.append({name: row[name] for name in names})
+
+    exposures = []
+    check(isinstance(document["exposures"], list))
+    for row in document["exposures"]:
+        check(isinstance(row, list) and len(row) == 7)
+        ecosystem = one_ecosystem(row[2])
+        exposures.append({"deployment_id": one_id(row[0]),
+                          "advisory_id": one_id(row[1]),
+                          "ecosystem": ecosystem, "package": one_package(row[3]),
+                          "version": one_version(ecosystem, row[4]),
+                          "opened_day": one_day(row[5]), "fix_by": one_int(row[6])})
+
+    check(isinstance(document["plans"], list))
+    yanks = []
+    for row in document["yanks"]:
+        check(isinstance(row, list) and len(row) == 4)
+        ecosystem = one_ecosystem(row[0])
+        yanks.append({"ecosystem": ecosystem, "package": one_package(row[1]),
+                      "version": one_version(ecosystem, row[2]),
+                      "day": one_day(row[3])})
+    freezes = []
+    check(isinstance(document["freezes"], list))
+    for row in document["freezes"]:
+        check(isinstance(row, list) and len(row) == 4)
+        freezes.append({"deployment_id": one_id(row[0]), "from": one_day(row[1]),
+                        "until": one_day(row[2]), "day": one_day(row[3])})
+
+    idem = []
+    check(isinstance(document["idempotency"], list))
+    for row in document["idempotency"]:
+        check(isinstance(row, list) and len(row) == 6)
+        principal, key, path, body, status, response = row
+        check(principal in ("feed", "scanner", "ops")
+              or (isinstance(principal, str) and principal.startswith("team:")))
+        check(isinstance(key, str) and key and isinstance(path, str))
+        text = body if isinstance(body, str) else json.dumps(
+            body, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        idem.append({"principal": principal, "key": key, "path": path,
+                     "raw": digest, "norm": digest, "status": status,
+                     "response": response})
+
+    state = state_from_stage3({
+        "format": STAGE3_FORMAT, "schema": SCHEMA,
+        "feed_token": roles["feed"][0], "scanner_token": roles["scanner"][0],
+        "ops_token": roles["ops"][0], "teams": teams, "spent": spent,
+        "deployments": deployments, "releases": releases, "advisories": advisories,
+        "scans": scans, "exposures": exposures, "plans": document["plans"],
+        "yanks": yanks, "freezes": freezes, "idem": idem, "highest": highest})
+    # A stage-2 export carries the stage-3 rule for `as_of` (stage 3, Upgrades): a read of
+    # the past may not name a day before the document's highest. A stage-3 export names no
+    # such floor, only the `known` and scan floors the stage-4 rules add.
+    if document["service"] == "exposure-stage2":
+        state["as_of_floor"] = highest
+    return state
+
+
 def state_from_export(document) -> dict:
     """State from a document a stage 1, stage 2 or stage 3 service produced (§13)."""
     object_of(document)
@@ -1473,6 +1631,8 @@ def state_from_export(document) -> dict:
         return state_from_stage2(document)
     if document.get("format") == STAGE3_FORMAT:
         return state_from_stage3(document)
+    if document.get("service") in CARRIED_STAGES and document.get("format") == 1:
+        return state_from_carried(document)
     check(document.get("format") == FORMAT)
     return state_from_stage4(document)
 
