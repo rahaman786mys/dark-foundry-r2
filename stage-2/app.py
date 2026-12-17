@@ -980,6 +980,9 @@ class App:
         if method == "POST" and parts == ["plans"]:
             self.need(caller, (OPS,))
             return self.post_plans(caller, headers, self.json_body(raw))
+        if method == "POST" and parts == ["yanks"]:
+            self.need(caller, (FEED,))
+            return self.post_yanks(caller, headers, self.json_body(raw))
         refuse(404, "not_found", f"no route {method} {path}")
 
     # ---- callers (spec 4, 5) -----------------------------------------------------------
@@ -1390,6 +1393,34 @@ class App:
             return ({"op": "plan", "plan": plan, "day": day}, 201, {"plan": plan})
 
         return self.guarded(caller, headers, "/plans", body, run)
+
+    # ---- yanked releases (stage 2) ------------------------------------------------------
+
+    def post_yanks(self, caller, headers, body):
+        body_object(body, ("package", "version", "day"), ("ecosystem",))
+        ecosystem = an_ecosystem(body.get("ecosystem"))
+        package = a_package(body["package"])
+        at = a_version(body["version"], ecosystem)
+        day = a_day(body["day"])
+        key = (ecosystem, package)
+
+        def run():
+            state = self.state
+            if day < state.accepted:
+                refuse(409, "stale_time", "day is behind the highest accepted day")
+            released = state.releases.get(key, {}).get(at)
+            if released is None:
+                refuse(409, "unknown_release",
+                       f"{ecosystem} {package} {body['version']} has not been released")
+            if at in state.yanked.get(key, {}):
+                refuse(409, "already_yanked", "that release is already yanked")
+            text = released["text"]
+            answer = {"yank": {"ecosystem": ecosystem, "package": package,
+                               "version": text, "day": day}}
+            return ({"op": "yank", "ecosystem": ecosystem, "package": package,
+                     "version": text, "day": day}, 200, answer)
+
+        return self.guarded(caller, headers, "/yanks", body, run)
 
     def make_plan(self, day, slots):
         """The policy of spec "A starting policy", with slots counted as "Plans" says.
