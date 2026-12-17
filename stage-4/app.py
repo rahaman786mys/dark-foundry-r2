@@ -28,7 +28,8 @@ SCHEMA = 1
 STAGE2_FORMAT = "exposure.stage-2"
 STAGE1_FORMAT = "exposure.stage-1"
 STAGE3_FORMAT = "exposure.stage-3"
-CARRIED_STAGES = ("exposure-stage2", "exposure-stage3")   # this repository's own exports
+# This repository's own exports, oldest first.
+CARRIED_STAGES = ("exposure-stage1", "exposure-stage2", "exposure-stage3")
 
 STATUS = {
     "validation_failed": 422,
@@ -557,8 +558,12 @@ def rows_of(state: dict, view: dict, day: int) -> list:
             advisory_id)
     until_by: dict = {}
     for one in view["acceptances"]:
-        key = (one["deployment_id"], one["advisory_id"])
-        until_by[key] = max(until_by.get(key, 0), one["until"])
+        # An acceptance covers only its own days (stage 4, Accepted risk): a read of an
+        # earlier day must not borrow an acceptance that had not begun, and a read of a
+        # later day must not keep one that has ended.
+        if one["from"] <= day <= one["until"]:
+            key = (one["deployment_id"], one["advisory_id"])
+            until_by[key] = max(until_by.get(key, 0), one["until"])
     rows = []
     for deployment_id in sorted(view["scans"]):
         scans = view["scans"][deployment_id]
@@ -832,12 +837,13 @@ def _load_idem(state: dict, document: dict) -> None:
                        "status": entry["status"], "response": entry["response"]}
 
 
-def _finish_import(state: dict) -> None:
+def _finish_import(state: dict, *, as_of=False, known=False, scan=False) -> None:
     """Order an older stage's history by day, then acceptance, and rebuild its exposures.
 
     A stage 1, 2 or 3 export carries no acceptance order, so one is given: by day, then by
-    the order the export lists the requests. After such an import a scan before the
-    document's highest day is stale and `known` may not go below it (stage 4, Upgrades).
+    the order the export lists the requests. The floors are each stage's own: a stage-2
+    export raises `as_of` (stage 3, Upgrades), while only the stage-3 export raises the
+    scan floor and `known` (stage 4, Upgrades).
     """
     events = []
     for order, (_, advisory) in enumerate(sorted(state["advisories"].items())):
@@ -862,9 +868,9 @@ def _finish_import(state: dict) -> None:
         days.append(day)
     state["days"] = days
     state["seq"] = len(days)
-    state["as_of_floor"] = state["highest"]
-    state["known_floor"] = state["highest"]
-    state["scan_floor"] = state["highest"]
+    state["as_of_floor"] = state["highest"] if as_of else 0
+    state["known_floor"] = state["highest"] if known else 0
+    state["scan_floor"] = state["highest"] if scan else 0
     for deployment_id in state["deployments"]:
         rebuild(state, deployment_id)
     rebuild_exposures(state)
@@ -1125,7 +1131,7 @@ def state_from_stage2(document) -> dict:
                                     "until": until, "day": day})
     _load_idem(state, document)
     state["highest"] = one_day(document["highest"])
-    _finish_import(state)
+    _finish_import(state, as_of=True, known=True)
     return state
 
 
@@ -1465,24 +1471,72 @@ def state_from_stage3(document) -> dict:
     return state
 
 
-def state_from_carried(document) -> dict:
-    """A stage-2 or stage-3 export as this repository's own service writes it (stage 4,
-    Upgrades).
+def _carried_stage1(document: dict) -> dict:
+    """This repository's stage-1 export in the shape its stage-3 service writes (stage 2,
+    Upgrades: every package is `plain`)."""
+    names = ("service", "format", "teams", "tokens", "deployments", "releases",
+             "advisories", "exposures", "plans", "accepted_day", "idempotency")
+    strict(document, names)
+    required(document, *names)
+    deployments = []
+    check(isinstance(document["deployments"], list))
+    for one in document["deployments"]:
+        object_of(one)
+        strict(one, ("deployment_id", "team_id", "settings", "runs", "last_scan_day",
+                     "scans"))
+        required(one, "deployment_id", "team_id", "settings", "scans")
+        check(isinstance(one["scans"], list))
+        scans = []
+        for scan in one["scans"]:
+            check(isinstance(scan, list) and len(scan) == 2
+                  and isinstance(scan[1], list))
+            scans.append([scan[0], [["plain", row[0], row[1]] for row in scan[1]]])
+        deployments.append({"deployment_id": one["deployment_id"],
+                            "team_id": one["team_id"], "settings": one["settings"],
+                            "scans": scans})
+    check(isinstance(document["releases"], list))
+    check(isinstance(document["advisories"], list))
+    check(isinstance(document["exposures"], list))
+    check(isinstance(document["plans"], list))
+    return {
+        "service": CARRIED_STAGES[2], "format": 1,
+        "teams": document["teams"], "tokens": document["tokens"],
+        "deployments": deployments,
+        "releases": [["plain", row[0], row[1], row[2]]
+                     for row in document["releases"]],
+        "advisories": [{**row, "ecosystem": "plain"} for row in document["advisories"]],
+        "exposures": [[row[0], row[1], "plain", row[2], row[3], row[4], row[5]]
+                      for row in document["exposures"]],
+        "plans": [{**plan, "upgrades": [{**one, "ecosystem": "plain"}
+                                        for one in plan["upgrades"]]}
+                  for plan in document["plans"]],
+        "yanks": [], "freezes": [],
+        "accepted_day": document["accepted_day"],
+        "idempotency": document["idempotency"]}
 
-    Its document says `"service": "exposure-stage2"` or `"exposure-stage3"` and
-    `"format": 1`, and its rows are lists of positions rather than named objects. Its
-    advisories were never amended, withdrawn or exploited late, it holds no acceptances,
-    and it records no acceptance order, so the carried state is rebuilt from the scans,
-    publications, changes and plans it names, ordered by day and then by the order the
-    document lists them.
+
+def state_from_carried(document) -> dict:
+    """A stage-1, stage-2 or stage-3 export as this repository's own service writes it
+    (stage 4, Upgrades).
+
+    Its document says `"service": "exposure-stage1"`, `"exposure-stage2"` or
+    `"exposure-stage3"` and `"format": 1`, and its rows are lists of positions rather than
+    named objects. Its advisories were never amended, withdrawn or exploited late, it holds
+    no acceptances, and it records no acceptance order, so the carried state is rebuilt
+    from the scans, publications, changes and plans it names, ordered by day and then by
+    the order the document lists them.
     """
     object_of(document)
+    carried = document.get("service") if isinstance(document, dict) else None
+    if carried == "exposure-stage1":
+        document = _carried_stage1(document)
+        carried = "exposure-stage1"
     names = ("service", "format", "teams", "tokens", "deployments", "releases",
              "advisories", "exposures", "plans", "yanks", "freezes", "accepted_day",
              "idempotency")
     strict(document, names + ("history",))
     required(document, *names)
-    check(document["service"] in CARRIED_STAGES and document["format"] == 1)
+    check(document["service"] in CARRIED_STAGES[1:] and document["format"] == 1)
     highest = one_day(document["accepted_day"])
 
     roles = {"feed": [], "scanner": [], "ops": []}
@@ -1614,11 +1668,17 @@ def state_from_carried(document) -> dict:
         "deployments": deployments, "releases": releases, "advisories": advisories,
         "scans": scans, "exposures": exposures, "plans": document["plans"],
         "yanks": yanks, "freezes": freezes, "idem": idem, "highest": highest})
-    # A stage-2 export carries the stage-3 rule for `as_of` (stage 3, Upgrades): a read of
-    # the past may not name a day before the document's highest. A stage-3 export names no
-    # such floor, only the `known` and scan floors the stage-4 rules add.
-    if document["service"] == "exposure-stage2":
+    # Each earlier stage's export carries that stage's floors and no more. A stage-2
+    # export carries the stage-3 rule for `as_of` (stage 3, Upgrades) and so a `known`
+    # floor too; only the stage-3 export raises the scan floor (stage 4, Upgrades).
+    if carried == "exposure-stage2":
         state["as_of_floor"] = highest
+        state["known_floor"] = highest
+        state["scan_floor"] = 0
+    elif carried == "exposure-stage1":
+        state["as_of_floor"] = 0
+        state["known_floor"] = 0
+        state["scan_floor"] = 0
     return state
 
 
