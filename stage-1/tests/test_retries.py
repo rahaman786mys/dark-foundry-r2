@@ -197,3 +197,19 @@ def test_r17_a_foreign_document_is_refused(stored):
     broken["exposures"] = document["exposures"] + [["d1", "A1", "libz", "1.0.0", 1, 0]]
     error(ops.post("/_test/import", json=broken), 422, "validation_failed")
     assert picture(ops) == before
+
+
+def test_r17_a_plan_survives_its_package_moving_on(stored):
+    """A day's plan names a package the deployment may no longer run later."""
+    ops, feed = build(stored)
+    scanner = stored.client("scanner-token")
+    assert stored.post(scanner, "/deployments/d3/scans",
+                       {"day": 4, "packages": [{"package": "libz", "version": "1.0.0"}]},
+                       "s-d3").status_code == 200
+    plan = stored.post(ops, "/plans", {"day": 4, "slots": 3}, "p-d3")
+    assert plan.status_code == 201 and plan.json()["plan"]["upgrades"]
+    assert stored.post(scanner, "/deployments/d3/scans", {"day": 5, "packages": []},
+                       "s-d3b").status_code == 200
+    document = ops.get("/_test/export").json()
+    assert ops.post("/_test/import", json=document).status_code == 204
+    assert ops.get("/_test/export").json()["plans"] == document["plans"]

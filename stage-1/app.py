@@ -464,8 +464,7 @@ def document_state(doc):
             package, text = a_package(one["package"]), one["version"]
             a_version(text)
             deployment = state.deployments.get(deployment_id)
-            if deployment is None or text not in state.releases.get(package, ()) \
-                    or package not in deployment.runs:
+            if deployment is None or text not in state.releases.get(package, ()):
                 refuse(422, "validation_failed", "an upgrade does not follow from the state")
             upgrades.append({"deployment_id": deployment_id, "package": package,
                              "version": text})
@@ -1192,6 +1191,7 @@ class App:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "exposure/1.0"
+    disable_nagle_algorithm = True
 
     def log_message(self, *_args):
         pass
@@ -1242,13 +1242,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def answer(self, status, payload):
         body = b"" if payload is None else json.dumps(payload).encode("utf-8")
-        self.send_response(status)
+        reason = self.responses.get(status, ("",))[0]
+        head = f"HTTP/1.1 {status} {reason}\r\n"
         if payload is not None:
-            self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
+            head += "Content-Type: application/json\r\n"
+        head += f"Content-Length: {len(body)}\r\n\r\n"
+        self.wfile.write(head.encode("latin-1") + body)
+        self.wfile.flush()
 
 
 APP = App()
