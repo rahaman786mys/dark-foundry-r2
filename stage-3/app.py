@@ -1725,6 +1725,7 @@ class App:
         weekday = day % 7
         ladders = {}          # key -> (non-yanked orders sorted, release records)
         edges = {}            # deployment id -> requirements of what it runs
+        inward = {}           # deployment id -> package -> requirements on it
 
         def ladder(key):
             found = ladders.get(key)
@@ -1749,6 +1750,16 @@ class App:
                         found.append((key, (key[0], one["package"]),
                                       one["low"], one["high"]))
                 edges[deployment.deployment_id] = found
+            return found
+
+        def inward_for(deployment):
+            """For each package, the requirements on it from the versions now running."""
+            found = inward.get(deployment.deployment_id)
+            if found is None:
+                found = {}
+                for holder, dep_key, low, high in edges_for(deployment):
+                    found.setdefault(dep_key, []).append((holder, low, high))
+                inward[deployment.deployment_id] = found
             return found
 
         def holds(at, low, high):
@@ -1777,6 +1788,7 @@ class App:
 
         used = set()          # the slot keys the plan already takes
         upgrades = {}         # (deployment_id, key) -> order
+        moved_by = {}         # deployment_id -> {key: order}
 
         def affordable(key, at):
             if key[0] == "plain":
@@ -1789,10 +1801,10 @@ class App:
             else:
                 used.add((key[0], key[1], at))
             upgrades[(deployment_id, key)] = at
+            moved_by.setdefault(deployment_id, {})[key] = at
 
         def moved_of(deployment_id):
-            return {key: at for (found, key), at in upgrades.items()
-                    if found == deployment_id}
+            return moved_by.get(deployment_id, {})
 
         def effective(moved, deployment, key):
             at = moved.get(key)
@@ -1801,22 +1813,26 @@ class App:
             text = deployment.runs.get(key)
             return None if text is None else order_of(key[0], text)
 
-        def consistent(deployment, moved):
-            """Rule 3, third sentence: every requirement of or on an upgraded package holds
-            once the deployment's upgrades are carried out together."""
-            for holder, dep_key, low, high in edges_for(deployment):
-                if holder in moved or dep_key not in moved:
-                    continue
-                at = effective(moved, deployment, dep_key)
-                if at is None or not holds(at, low, high):
-                    return False
+        def violation(deployment, moved):
+            """The first requirement of or on an upgraded package that does not hold once
+            `moved`'s upgrades are carried out, or None (rule 3, third sentence)."""
             for holder, at in moved.items():
                 for one in needs_at(holder, at):
                     dep_key = (holder[0], one["package"])
                     found = effective(moved, deployment, dep_key)
                     if found is None or not holds(found, one["low"], one["high"]):
-                        return False
-            return True
+                        return holder, dep_key, one["low"], one["high"]
+            for dep_key in moved:
+                for holder, low, high in inward_for(deployment).get(dep_key, ()):
+                    if holder in moved:
+                        continue
+                    found = effective(moved, deployment, dep_key)
+                    if found is None or not holds(found, low, high):
+                        return holder, dep_key, low, high
+            return None
+
+        def consistent(deployment, moved):
+            return violation(deployment, moved) is None
 
         criticality = {deployment_id: deployment.criticality_on(day)
                        for deployment_id, deployment in state.deployments.items()}
@@ -1838,11 +1854,12 @@ class App:
                 and advisory["exploited_day"] <= day
             weight = (criticality[deployment_id] * advisory["severity"]
                       * (10 if exploited else 1) * (5 if day > exposure["fix_by"] else 1))
-            ranked.append(((-weight, deployment_id, advisory_id), key, running_at, ranges))
+            ranked.append(((-weight, deployment_id, advisory_id), key, running_at,
+                           closing_orders(key, running_at, ranges)))
         ranked.sort(key=lambda row: row[0])
 
-        def try_add(deployment, key, running_at, ranges):
-            for at in closing_orders(key, running_at, ranges):
+        def try_add(deployment, key, closers):
+            for at in closers:
                 if not affordable(key, at):
                     return False
                 if consistent(deployment, {**moved_of(deployment.deployment_id), key: at}):
@@ -1861,10 +1878,10 @@ class App:
             deployment = state.deployments[deployment_id]
             while changed:
                 changed = False
-                for _rank, key, running_at, ranges in by_dep.get(deployment_id, ()):
+                for _rank, key, _running_at, closers in by_dep.get(deployment_id, ()):
                     if (deployment_id, key) in upgrades:
                         continue
-                    if try_add(deployment, key, running_at, ranges):
+                    if try_add(deployment, key, closers):
                         changed = True
             return
 
@@ -1876,41 +1893,29 @@ class App:
             walked.add(deployment_id)
             walk(deployment_id)
 
-        def close_set(deployment, key, running_at, ranges):
+        def close_set(deployment, key, closers):
             """The fewest upgrades of `deployment` that rule 3 lets the plan add together
             and that close the exposure, or None."""
             deployment_id = deployment.deployment_id
             moved = moved_of(deployment_id)
             seen = set()
+            newer_cache = {}
 
             def newer(package_key):
+                if package_key in newer_cache:
+                    return newer_cache[package_key]
                 if package_key not in deployment.runs or package_key in moved:
+                    newer_cache[package_key] = []
                     return []
-                base = moved.get(package_key)
-                if base is None:
-                    base = order_of(package_key[0], deployment.runs[package_key])
+                base = order_of(package_key[0], deployment.runs[package_key])
                 found, _versions = ladder(package_key)
-                return [at for at in found if at > base]
+                newer_cache[package_key] = [at for at in found if at > base]
+                return newer_cache[package_key]
 
             def priced(chosen):
                 return sum(1 if package_key[0] == "plain"
                            else (package_key[0], package_key[1], at) not in used
                            for package_key, at in chosen.items())
-
-            def broken(trial):
-                for holder, dep_key, low, high in edges_for(deployment):
-                    if holder in trial or dep_key not in trial:
-                        continue
-                    at = effective(trial, deployment, dep_key)
-                    if at is None or not holds(at, low, high):
-                        return holder, dep_key, low, high
-                for holder, at in trial.items():
-                    for one in needs_at(holder, at):
-                        dep_key = (holder[0], one["package"])
-                        found = effective(trial, deployment, dep_key)
-                        if found is None or not holds(found, one["low"], one["high"]):
-                            return holder, dep_key, one["low"], one["high"]
-                return None
 
             def search(chosen):
                 mark = frozenset(chosen.items())
@@ -1920,7 +1925,7 @@ class App:
                 if len(used) + priced(chosen) > slots:
                     return None
                 trial = {**moved, **chosen}
-                problem = broken(trial)
+                problem = violation(deployment, trial)
                 if problem is None:
                     return chosen
                 holder, dep_key, low, high = problem
@@ -1934,7 +1939,7 @@ class App:
                         return got
                 return None
 
-            for at in closing_orders(key, running_at, ranges):
+            for at in closers:
                 if not affordable(key, at):
                     break
                 got = search({key: at})
@@ -1942,15 +1947,20 @@ class App:
                     return got
             return None
 
+        failures = set()      # a set search that failed stays failed: the plan only grows
         while len(used) < slots:
             progress = False
-            for _rank, key, running_at, ranges in ranked:
+            for _rank, key, _running_at, closers in ranked:
                 deployment_id = _rank[1]
                 if (deployment_id, key) in upgrades:
                     continue
                 deployment = state.deployments[deployment_id]
-                found = close_set(deployment, key, running_at, ranges)
+                mark = (deployment_id, key, frozenset(moved_of(deployment_id).items()))
+                if mark in failures:
+                    continue
+                found = close_set(deployment, key, closers)
                 if not found:
+                    failures.add(mark)
                     continue
                 for package_key, at in found.items():
                     take(deployment_id, package_key, at)
