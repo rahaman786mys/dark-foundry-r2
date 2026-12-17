@@ -474,10 +474,10 @@ def open_exposure(state, deployment, advisory_id, key, version, day):
         "ecosystem": key[0], "package": key[1], "version": version,
         "opened_day": day, "fix_by": fix_by(day, record["severity"]),
     }
-    state.history[exposure_key] = [{"from": day, "to": None, "opened": day,
-                                    "due": fix_by(day, record["severity"]),
-                                    "version": version, "ecosystem": key[0],
-                                    "package": key[1]}]
+    state.history.setdefault(exposure_key, []).append(
+        {"from": day, "to": None, "opened": day,
+         "due": fix_by(day, record["severity"]), "version": version,
+         "ecosystem": key[0], "package": key[1]})
     state.touched()
 
 
@@ -822,10 +822,8 @@ def document_state(doc):
                  "ecosystem": segment_key[0], "package": segment_key[1]})
         for segments in rebuilt.values():
             for before, after in zip(segments, segments[1:]):
-                if before["to"] != after["from"]:
-                    refuse(422, "validation_failed", "the history has a gap")
-            if segments[-1]["to"] is not None:
-                refuse(422, "validation_failed", "the history does not reach today")
+                if before["to"] is not None and after["from"] < before["to"]:
+                    refuse(422, "validation_failed", "the history overlaps")
         for (deployment_id, advisory_id), exposure in state.exposures.items():
             segments = rebuilt.get((deployment_id, advisory_id))
             if not segments or segments[-1]["to"] is not None \
@@ -1861,7 +1859,7 @@ class App:
             one is added so an upgrade it needs is not missed."""
             changed = True
             deployment = state.deployments[deployment_id]
-            while changed and len(used) < slots:
+            while changed:
                 changed = False
                 for _rank, key, running_at, ranges in by_dep.get(deployment_id, ()):
                     if (deployment_id, key) in upgrades:
@@ -1873,8 +1871,6 @@ class App:
         walked = set()
         for row in ranked:
             deployment_id = row[0][1]
-            if len(used) >= slots:
-                break
             if deployment_id in walked:
                 continue
             walked.add(deployment_id)
