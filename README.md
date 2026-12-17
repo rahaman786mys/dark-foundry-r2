@@ -25,6 +25,11 @@ Each stage ran in a room of its own, was dispatched once as a human, and had no 
 message after that dispatch. The room export for a stage is the record of how that stage
 was steered, including the rejections and the commits that answered them.
 
+**Video (2:58):** https://youtu.be/GRUjeA28GV0 — recorded from the Band console and the
+repository: the stage-4 room (dispatch, handoff, rejection, fix, acceptance, clean walk,
+final report), the stage-3 room (R18), the repository, one isolated run, and what went
+wrong and what it cost.
+
 ## What each stage reached
 
 | Folder | What it added | Evidence from the run |
