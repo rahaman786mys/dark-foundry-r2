@@ -1,4 +1,4 @@
-"""Stage-2 acceptance tests, one block per requirement of the stage-2 ledger.
+﻿"""Stage-2 acceptance tests, one block per requirement of the stage-2 ledger.
 
 Every test names the requirement it covers (S2-01 ... S2-28).
 """
@@ -258,7 +258,7 @@ def stage1(document):
                        for day, found in row["scans"]]}
             for row in document["deployments"]],
         "releases": [[package, text, day]
-                     for _eco, package, text, day in document["releases"]],
+                     for _eco, package, text, day, _requires in document["releases"]],
         "advisories": [{key: value for key, value in record.items()
                         if key != "ecosystem"} for record in document["advisories"]],
         "exposures": [[deployment_id, advisory_id, package, text, opened, due]
@@ -319,3 +319,4 @@ def test_s2_28_the_oldest_closing_version_is_chosen(fleet):
     scan(fleet, "d3", 0, ("plain", "libz", "1.0.0"))
     plan = post(fleet, fleet.ops, "/plans", {"day": 0, "slots": 1}).json()["plan"]
     assert [one["version"] for one in plan["upgrades"]] == ["1.1.0"]
+

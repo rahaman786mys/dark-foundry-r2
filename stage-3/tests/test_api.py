@@ -167,7 +167,8 @@ def test_r5_release_shape_and_duplicates(fleet, act):
     answer = act.release("1.2.0")
     assert answer.status_code == 201
     assert answer.json() == {"release": {"ecosystem": "plain", "package": "libz",
-                                         "version": "1.2.0", "day": 0}}
+                                         "version": "1.2.0", "day": 0,
+                                         "requires": []}}
     error(act.release("1.2.0"), 409, "already_released")
 
 
@@ -262,4 +263,5 @@ def test_r10_change_validation_and_order(fleet, act):
     error(act.post(fleet.ops, "/deployments/d1/changes", {"day": 1, "criticality": 2}),
           409, "stale_time")
     assert fleet.ops.get("/deployments/d1").json()["deployment"]["criticality"] == 4
+
 

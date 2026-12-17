@@ -1,4 +1,4 @@
-"""Stage-1 scans and exposures: R8 (scans), R11 (exposure lifecycle), R12 (the list)."""
+﻿"""Stage-1 scans and exposures: R8 (scans), R11 (exposure lifecycle), R12 (the list)."""
 
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ def test_r11_a_scan_opens_an_exposure(fleet, act):
     assert listed["has_more"] is False
     assert listed["exposures"] == [{
         "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain",
-        "package": "libz", "version": "1.0.0",
+        "package": "libz", "version": "1.0.0", "via": ["libz"],
         "opened_day": 4, "fix_by": 34, "exploited": False, "overdue": False}]
 
 
@@ -183,3 +183,4 @@ def test_r12_list_validation(fleet):
                 {"after": "a/b/c"}, {"after": "/"}):
         answer = fleet.ops.get("/exposures", params=bad)
         assert answer.status_code == 422, (bad, answer.text)
+
