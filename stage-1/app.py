@@ -1190,11 +1190,19 @@ class App:
                 continue
             held_spans = [(advisory_id, fix, spans[advisory_id]) for advisory_id, fix in held]
             probe = {later[-1][1]}      # the newest release closes the most, at worst
+            ladder_values = [value for value, _text in later]
             for _advisory_id, _fix, span in held_spans:
-                for value, text in later:
-                    if not covered(value, span):
-                        probe.add(text)
-                        break
+                escape = None           # the first version at or above the span that holds
+                for low, high in span:
+                    if (low is None or current >= low) and (high is None or current < high):
+                        if high is not None and (escape is None or high < escape):
+                            escape = high
+                if escape is None:
+                    probe.add(later[0][1])      # nothing above closes it: any move helps
+                else:
+                    index = bisect.bisect_left(ladder_values, escape)
+                    if index < len(later):
+                        probe.add(later[index][1])
             held_ids = {advisory_id for advisory_id, _fix, _span in held_spans}
             best = None
             for text in probe:
